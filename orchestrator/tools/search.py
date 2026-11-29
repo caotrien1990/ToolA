@@ -349,9 +349,12 @@ async def _find_symbol_unbounded(name: str = "", path: str = "", project_path: s
         # channels. Shape mirrors read/fs.py's PATH_NOT_FOUND so one tool family
         # answers one way. Note `path` here has already absorbed project_path
         # (see the assignment above), so there is no second candidate to report.
+        from orchestrator.graph.tools import _suggest_project_path
+        _suggestion = _suggest_project_path(str(path))
+        _dym = f" Did you mean: {_suggestion}?" if _suggestion else ""
         return json.dumps({
             "ok": False,
-            "error": f"Path not found: {path}",
+            "error": f"Path not found: {path}" + _dym,
             "error_name": "PATH_NOT_FOUND",
             "retryable": False,
             "path": str(base),
@@ -1900,7 +1903,12 @@ async def search_code(query: str = "", path: str = "", project_path: str = "",
             if candidate2.exists():
                 base = candidate2
     if not base.exists():
-        return json.dumps({"ok": False, "error": f"Path not found: {_path}", "error_name": "PATH_NOT_FOUND", "tried_paths": [str(Path(_path)), str(Path(project_path) / path) if (project_path and path) else None], "ca_next_action": "verify_path_or_pass_project_path_with_relative_path", "hint": "Pass path as absolute OR pair (project_path, path) where path is relative to project root."}, ensure_ascii=False)
+        # F-C4: did-you-mean on the not-found error path only (lazy import: no
+        # new module-level dependency from search onto the graph tool layer).
+        from orchestrator.graph.tools import _suggest_project_path
+        _suggestion = _suggest_project_path(str(_path))
+        _dym = f" Did you mean: {_suggestion}?" if _suggestion else ""
+        return json.dumps({"ok": False, "error": f"Path not found: {_path}" + _dym, "error_name": "PATH_NOT_FOUND", "tried_paths": [str(Path(_path)), str(Path(project_path) / path) if (project_path and path) else None], "ca_next_action": "verify_path_or_pass_project_path_with_relative_path", "hint": "Pass path as absolute OR pair (project_path, path) where path is relative to project root."}, ensure_ascii=False)
 
     if mode == "smart":
         raw_tokens = [t for t in re.split(r"[\s,;:|/\\\"'`()\[\]{}]+", query) if len(t) >= 2]

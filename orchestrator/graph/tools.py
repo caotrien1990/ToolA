@@ -45,6 +45,43 @@ def _err(_name: str, exc: Exception) -> str:
                         "error": str(exc)}, ensure_ascii=False)
 
 
+def _suggest_project_path(bad_path: str) -> str | None:
+    """F-C4: did-you-mean for a not-found project path (error path only).
+
+    Strip ONE trailing parenthetical ("21. ToolQ (TQ)" -> "21. ToolQ"), then
+    EXACT-match the stripped name against the parent directory's children.
+    Return the full suggested path ONLY when exactly one child matches;
+    otherwise None. No prefix/substring matching, no auto-correction.
+    """
+    try:
+        raw = str(bad_path)
+        stripped = re.sub(r"\s*\([^()]*\)\s*$", "", raw).strip()
+        if not stripped or stripped == raw.strip():
+            # nothing was stripped: the name itself is wrong, not annotated
+            return None
+        trimmed = stripped.rstrip("/\\")
+        name = os.path.basename(trimmed)
+        parent = os.path.dirname(trimmed)
+        if not name or not parent or not os.path.isdir(parent):
+            return None
+        matches = [child for child in os.listdir(parent)
+                   if child == name
+                   and os.path.isdir(os.path.join(parent, child))]
+        if len(matches) != 1:
+            return None
+        sep = "\\" if "\\" in trimmed else "/"
+        return parent + sep + matches[0]
+    except OSError:
+        return None
+
+
+def _did_you_mean(bad_path: str) -> str:
+    """F-C4: the appended error-path suffix, or "" when there is no suggestion."""
+    suggestion = _suggest_project_path(bad_path)
+    return f" Did you mean: {suggestion}?" if suggestion else ""
+
+
+
 def _clean_project_path(project_path: str) -> tuple[str, str | None]:
     """Normalize a project path at the tool boundary (RISK-3 guard).
 
@@ -460,7 +497,7 @@ async def cbm_index(project_path: str = "", scope: str = "core", **aliases) -> s
     # directory and report success.
     if not os.path.isdir(project_path):
         return _json.dumps({"ok": False, "error_name": "INVALID_PROJECT_PATH",
-                            "error": f"project_path is not an existing directory: {project_path}"},
+                            "error": f"project_path is not an existing directory: {project_path}" + _did_you_mean(project_path)},
                            ensure_ascii=False)
     try:
         async with _graph_write_lock(project_path):
@@ -490,7 +527,7 @@ async def cbm_graph_status(project_path: str = "", **aliases) -> str:  # noqa: A
     # path (caller bug) from a valid-but-unindexed project (documented fail-open).
     if not os.path.isdir(project_path):
         return _json.dumps({"ok": False, "error_name": "INVALID_PROJECT_PATH",
-                            "error": f"project_path is not an existing directory: {project_path}"},
+                            "error": f"project_path is not an existing directory: {project_path}" + _did_you_mean(project_path)},
                            ensure_ascii=False)
     try:
         return _ok(await asyncio.to_thread(_status.graph_status, project_path))
@@ -1080,7 +1117,7 @@ async def cbm_cycle_point(project_path: str = "", **aliases) -> str:  # noqa: AR
     # must not be reported as a valid-but-unindexed project.
     if not os.path.isdir(project_path):
         return _json.dumps({"ok": False, "error_name": "INVALID_PROJECT_PATH",
-                            "error": f"project_path is not an existing directory: {project_path}"},
+                            "error": f"project_path is not an existing directory: {project_path}" + _did_you_mean(project_path)},
                            ensure_ascii=False)
     try:
         _auto_idx: dict | None = None
@@ -1112,7 +1149,7 @@ async def cbm_analysis_view(
                             "error": path_err}, ensure_ascii=False)
     if not os.path.isdir(project_path):
         return _json.dumps({"ok": False, "error_name": "INVALID_PROJECT_PATH",
-                            "error": f"project_path is not an existing directory: {project_path}"},
+                            "error": f"project_path is not an existing directory: {project_path}" + _did_you_mean(project_path)},
                            ensure_ascii=False)
     try:
         result = await _analysis_service.run_analysis_view(
@@ -1176,7 +1213,7 @@ async def cbm_test_gap(
                             "error": path_err}, ensure_ascii=False)
     if not os.path.isdir(project_path):
         return _json.dumps({"ok": False, "error_name": "INVALID_PROJECT_PATH",
-                            "error": f"project_path is not an existing directory: {project_path}"},
+                            "error": f"project_path is not an existing directory: {project_path}" + _did_you_mean(project_path)},
                            ensure_ascii=False)
     included = _as_path_list(included_files)
     tests = _as_path_list(test_files) or []
@@ -1340,7 +1377,7 @@ async def cbm_quality_gate(
                             "error": path_err}, ensure_ascii=False)
     if not os.path.isdir(project_path):
         return _json.dumps({"ok": False, "error_name": "INVALID_PROJECT_PATH",
-                            "error": f"project_path is not an existing directory: {project_path}"},
+                            "error": f"project_path is not an existing directory: {project_path}" + _did_you_mean(project_path)},
                            ensure_ascii=False)
     chosen = str(mode or aliases.get("gate_mode") or "rules").strip().lower()
     if chosen not in {"rules", "compare", "snapshot"}:
@@ -1466,7 +1503,7 @@ async def cbm_what_if(
                             "error": path_err}, ensure_ascii=False)
     if not os.path.isdir(project_path):
         return _json.dumps({"ok": False, "error_name": "INVALID_PROJECT_PATH",
-                            "error": f"project_path is not an existing directory: {project_path}"},
+                            "error": f"project_path is not an existing directory: {project_path}" + _did_you_mean(project_path)},
                            ensure_ascii=False)
     included = _as_path_list(included_files)
     tests = _as_path_list(test_files) or []
@@ -1559,7 +1596,7 @@ async def cbm_evolution(
                             "error": path_err}, ensure_ascii=False)
     if not os.path.isdir(project_path):
         return _json.dumps({"ok": False, "error_name": "INVALID_PROJECT_PATH",
-                            "error": f"project_path is not an existing directory: {project_path}"},
+                            "error": f"project_path is not an existing directory: {project_path}" + _did_you_mean(project_path)},
                            ensure_ascii=False)
     included = _as_path_list(included_files)
     days = _as_lookback(
@@ -1609,7 +1646,7 @@ async def cbm_dsm(
                             "error": path_err}, ensure_ascii=False)
     if not os.path.isdir(project_path):
         return _json.dumps({"ok": False, "error_name": "INVALID_PROJECT_PATH",
-                            "error": f"project_path is not an existing directory: {project_path}"},
+                            "error": f"project_path is not an existing directory: {project_path}" + _did_you_mean(project_path)},
                            ensure_ascii=False)
     included = _as_path_list(included_files)
     tests = _as_path_list(test_files) or []

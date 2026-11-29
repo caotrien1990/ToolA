@@ -72,6 +72,29 @@ class TestTheProducerNamesTheFailure:
             {"ok": False, "stderr": "ModuleNotFoundError: No module named pytest"})
         assert "No module named pytest" in detail
 
+    def test_whitespace_only_stderr_falls_through_to_stdout(self):
+        """SD-8: a lone-newline stderr is not a diagnosis; stdout names it."""
+        answer = _failing_pytest_answer(tail="=== 2 failed in 1.00s ===")
+        answer["stderr"] = "\n"
+        detail = srv._error_detail_from_result(answer)
+        assert "2 failed" in detail
+        assert not detail.startswith("EMPTY_ERROR_DETAIL")
+
+    def test_spaces_and_tabs_stderr_falls_through_to_stdout(self):
+        """SD-8: spaces-and-tabs stderr must fall through exactly the same."""
+        answer = _failing_pytest_answer(tail="=== 2 failed in 1.00s ===")
+        answer["stderr"] = "  \t"
+        detail = srv._error_detail_from_result(answer)
+        assert "2 failed" in detail
+        assert not detail.startswith("EMPTY_ERROR_DETAIL")
+
+    def test_a_real_stderr_still_wins_and_is_returned_stripped(self):
+        """SD-8 PINNED: a real stderr outranks stdout, returned stripped."""
+        detail = srv._error_detail_from_result(
+            {"ok": False, "stderr": "\nModuleNotFoundError: boom\n",
+             "stdout": "=== 1 failed ==="})
+        assert detail == "ModuleNotFoundError: boom"
+
     def test_negative_control_the_old_chain_still_loses_a_pytest_failure(self):
         """This is the measured bug: 441 rows, stdout present, stderr empty."""
         answer = _failing_pytest_answer()
@@ -121,6 +144,21 @@ class TestTheProducerNamesTheFailure:
         assert detail.startswith("EMPTY_ERROR_DETAIL")
         assert "SYNTAX_ERROR_PRE_WRITE" in detail
 
+    def test_a_syntax_detail_names_the_failure_not_empty(self):
+        """SD-7: SYNTAX_ERROR_PRE_WRITE answers carry `detail`, not `error`."""
+        detail = srv._error_detail_from_result(
+            {"ok": False, "error_name": "SYNTAX_ERROR_PRE_WRITE",
+             "detail": "line 5: invalid syntax"})
+        assert detail == "line 5: invalid syntax"
+        assert not detail.startswith("EMPTY_ERROR_DETAIL")
+
+    def test_error_still_wins_over_detail(self):
+        """PINNED: adding `detail` to the chain must not demote `error`."""
+        detail = srv._error_detail_from_result(
+            {"ok": False, "error": "canonical message",
+             "detail": "line 5: invalid syntax"})
+        assert detail == "canonical message"
+
     def test_a_silent_failure_with_no_error_name_says_unknown_not_empty(self):
         detail = srv._error_detail_from_result({"ok": False})
         assert "error_name=unknown" in detail
@@ -146,6 +184,16 @@ class TestTheCompactKeepsTheOneGroupableField:
     def test_a_successful_answer_adds_no_error_key(self):
         compact = srv._compact_accounting_result({"ok": True, "stdout": "fine"}, {})
         assert "error_name" not in compact
+
+    def test_detail_survives_the_compact_capped(self):
+        """SD-7: the syntax detail must reach the audit row, capped at 2000."""
+        compact = srv._compact_accounting_result(
+            {"ok": False, "error_name": "SYNTAX_ERROR_PRE_WRITE",
+             "detail": "line 5: invalid syntax"}, {})
+        assert compact["detail"] == "line 5: invalid syntax"
+        capped = srv._compact_accounting_result(
+            {"ok": False, "detail": "D" * 5000}, {})
+        assert len(capped["detail"]) == 2000
 
     @pytest.mark.parametrize("field", [
         "error_owner", "correlation_type", "correlation_key", "evidence",

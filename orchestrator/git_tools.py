@@ -25,7 +25,14 @@ def _run(root, args, timeout=60, check=True):
 
 def resolve_root(project_path):
     root=Path(project_path).resolve()
-    if not root.is_dir(): raise GitToolError('PROJECT_PATH_NOT_FOUND',str(root))
+    if not root.is_dir():
+        # F-C4: did-you-mean on the not-found error path only (lazy import).
+        # Try the RAW project_path first (resolve() can normalize away the
+        # trailing parenthetical); fall back to the resolved path.
+        from orchestrator.graph.tools import _suggest_project_path
+        _suggestion=_suggest_project_path(str(project_path)) or _suggest_project_path(str(root))
+        _dym=f" Did you mean: {_suggestion}?" if _suggestion else ""
+        raise GitToolError('PROJECT_PATH_NOT_FOUND',str(root)+_dym)
     top=_run(root,['rev-parse','--show-toplevel'])['stdout'].strip()
     if not top: raise GitToolError('NOT_A_GIT_REPOSITORY',str(root))
     actual=Path(top).resolve()

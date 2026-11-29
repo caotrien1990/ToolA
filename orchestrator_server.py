@@ -885,12 +885,15 @@ def _error_detail_from_result(result) -> str:
     """
     if not isinstance(result, dict):
         return "EMPTY_ERROR_DETAIL: tool failed with no result body"
-    for key in ("error", "stderr", "warning"):
-        value = result.get(key)
+    for key in ("error", "stderr", "warning", "detail"):
+        # SD-8 (2026-11-29): strip BEFORE truthiness -- a whitespace-only
+        # stderr (a lone newline, or spaces/tabs) is not a diagnosis and
+        # must fall through to the stdout tail, like the stdout branch below.
+        value = str(result.get(key) or "").strip()
         if value:
             # SD-3 (2026-11-28): 300 -> 2000. The 300 cut lost Playwright's
             # diagnostic tail (8 CLICK_FAILED reasons exactly 300, mid-word).
-            return str(value)[:2000]
+            return value[:2000]
     tail = str(result.get("stdout") or "")[-2000:].strip()
     if tail:
         return tail
@@ -939,6 +942,11 @@ def _compact_accounting_result(result, task_meta: dict) -> dict:
         # writing it twice per row buys nothing.
         if result.get("error_name") is not None:
             compact["error_name"] = str(result.get("error_name"))[:80]
+        # SD-7 (2026-11-29): keep `detail` -- write-validation failures
+        # (SYNTAX_ERROR_PRE_WRITE) name the exact failing line there, not in
+        # `error`, and this whitelist was dropping it from the audit row.
+        if result.get("detail") is not None:
+            compact["detail"] = str(result.get("detail"))[:2000]
         validation = result.get("validation")
         if isinstance(validation, dict) and validation.get("warnings"):
             compact["validation"] = {"warnings": True}
@@ -964,6 +972,26 @@ def _compact_accounting_result(result, task_meta: dict) -> dict:
                 compact[key] = result.get(key)
         if result.get("retryable") is not None:
             compact["retryable"] = bool(result.get("retryable"))
+        # TQF (2026-11-29): keep a BOUNDED admission dict so a TOOL_QUEUE_FULL
+        # row names the slot, the holder and the wait instead of a bare name.
+        # ERROR PATH ONLY (ok is not True) and SCALARS ONLY: numbers pass
+        # through, strings are capped at 120, dict/list values are DROPPED --
+        # as_payload still carries the full status.
+        admission = result.get("admission")
+        if result.get("ok") is not True and isinstance(admission, dict):
+            bounded: dict = {}
+            for key in ("category", "holder_op_id"):
+                if admission.get(key) is not None:
+                    bounded[key] = str(admission.get(key))[:120]
+            for key in ("limit", "held", "waiters", "queue_capacity",
+                        "held_for_sec", "oldest_wait_ms"):
+                value = admission.get(key)
+                if isinstance(value, bool) or isinstance(value, (int, float)):
+                    bounded[key] = value
+                elif isinstance(value, str):
+                    bounded[key] = value[:120]
+            if bounded:
+                compact["admission"] = bounded
         holder = result.get("holder")
         if isinstance(holder, dict):
             compact["holder"] = {k: str(v)[:120] for k, v in list(holder.items())[:6]}
@@ -2319,13 +2347,29 @@ _WRITE_SEM_TOOLS = {"write_fix", "write_fix_html", "write_new_file",
 class ToolAdmissionOverloaded(RuntimeError):
     error_name = "TOOL_QUEUE_FULL"
 
-    def __init__(self, category: str, status: dict):
+    def __init__(self, category: str, status: dict, *, timed_out: bool = False):
         self.category = category
         self.status = status
-        super().__init__(
-            f"tool admission queue '{category}' is full "
-            f"({status.get('waiters')}/{status.get('queue_capacity')})"
-        )
+        self.timed_out = timed_out
+        if timed_out:
+            # TQF (2026-11-29): the wait-timeout path names the wait and the
+            # holder; the immediate queue-full path keeps its "is full" message.
+            message = (
+                f"timed out after {_sem_wait_timeout_s(category):g}s waiting "
+                f"for the {category} slot "
+                f"({status.get('waiters')}/{status.get('queue_capacity')})"
+            )
+            if status.get("holder_op_id"):
+                message += (
+                    f"; holder={status.get('holder_op_id')} "
+                    f"held_for={status.get('held_for_sec')}s"
+                )
+        else:
+            message = (
+                f"tool admission queue '{category}' is full "
+                f"({status.get('waiters')}/{status.get('queue_capacity')})"
+            )
+        super().__init__(message)
 
     def as_payload(self) -> dict:
         return {
@@ -2462,7 +2506,8 @@ async def _acquire_tool_semaphore(tool_name: str, body: dict, operation_id: str)
             await asyncio.wait_for(sem.acquire(), timeout=_sem_wait_timeout_s(category))
         except asyncio.TimeoutError:
             _SEMAPHORE_REJECTED[category] = _SEMAPHORE_REJECTED.get(category, 0) + 1
-            raise ToolAdmissionOverloaded(category, _admission_status(category))
+            raise ToolAdmissionOverloaded(
+                category, _admission_status(category), timed_out=True)
     finally:
         _SEMAPHORE_WAITERS[category] = max(
             0, _SEMAPHORE_WAITERS.get(category, 1) - 1)
@@ -4884,6 +4929,21 @@ def _exception_text(exc) -> str:
     return f"{name}: {detail}" if detail else name
 
 
+# SD-9 (2026-11-29): ONE auth-context matcher shared by _infer_error_name and
+# the _ca_guidance fetch-token note. A bare "token" substring classified
+# PowerShell parser errors ("Unexpected token", "MissingExpressionAfterToken")
+# as MUTATION_TOKEN_REQUIRED and attached a fetch-token note to them.
+_AUTH_TOKEN_MARKERS = (
+    "mutation token", "x-orchestrator-token", "token required",
+    "token expired", "missing token", "mutation_token_required",
+)
+
+
+def _is_auth_token_error(lower: str) -> bool:
+    """True only for auth-context token failures; `lower` is already lowercased."""
+    return any(marker in lower for marker in _AUTH_TOKEN_MARKERS)
+
+
 def _infer_error_name(tool_name: str, error: str, body: dict | None = None) -> str:
     lower = (error or "").lower()
     body = body if isinstance(body, dict) else {}
@@ -4896,7 +4956,7 @@ def _infer_error_name(tool_name: str, error: str, body: dict | None = None) -> s
         return "SNAPSHOT_CAPTURE_RACE"
     if "permission denied" in lower:
         return "FILE_ACCESS_DENIED"
-    if "token" in lower:
+    if _is_auth_token_error(lower):
         return "MUTATION_TOKEN_REQUIRED"
     if "active session" in lower:
         return "ACTIVE_SESSION_REQUIRED"
@@ -6224,7 +6284,10 @@ def _ca_guidance(tool_name: str, error: str = "", body: dict | None = None,
         f"Read schema with GET {_base}/api/tools if a field is unclear.",
     ]
     lower_error = error.lower()
-    if "token" in lower_error:
+    # SD-9 (2026-11-29): the SAME narrowed auth-context condition as
+    # _infer_error_name -- a bare "token" substring put this fetch-token note
+    # on PowerShell parser errors ("Unexpected token") that are not auth failures.
+    if _is_auth_token_error(lower_error):
         notes.insert(0, "Fetch GET /api/token via your configured ToolA base (ORCHESTRATOR_BASE_URL) and send X-Orchestrator-Token on mutating calls. Schema: toola-call schema <tool>.")
     if "backup" in lower_error:
         notes.insert(0, "Call backup_status first; if missing, ask the user before backup_project or use backup_override only after approval.")
