@@ -130,6 +130,10 @@ def _pin_or_create_snapshot(
             include_file=functools.partial(fo.should_scan_for_text, project_root=root),
             # B027: bind root so a project's .orchestrator_ignore reaches the
             # snapshot search_code serves from, not just the os.walk paths below.
+            # F-A11 (TOOLA 2026-11-29 round 2): the publish walk itself asks
+            # should_skip_dir_path on the REAL candidate path (the predicate
+            # the INDEX walks prune with); skip_dir here is only the name-only
+            # overlay (project_ignore unskips included).
             skip_dir=functools.partial(fo.should_skip_dir, project_root=root),
             index=None,
             deadline_at=deadline_at,
@@ -2291,6 +2295,15 @@ async def search_code(query: str = "", path: str = "", project_path: str = "",
                     records_pre_validated=True,
                 )
             payload_out = {"results": results, "snapshot_id": pin.snapshot_id}
+            # SNAPSHOT-LOCK (TOOLA 2026-11-29): the served manifest carries this
+            # generation's quarantined omissions (publish_snapshot records an
+            # UNREADABLE / disappeared source in snapshot_omitted_files instead
+            # of aborting). Carry them into the producer payload so the final
+            # response surfaces them -- a readable-file search must never
+            # silently hide an unreadable SOURCE file.
+            _omitted = pin.manifest.get("snapshot_omitted_files")
+            if isinstance(_omitted, dict) and _omitted:
+                payload_out["snapshot_omitted_files"] = dict(_omitted)
             if not results:
                 # P13: a 0-hit must never certify a clean index while the SNAPSHOT
                 # this search served predates INDEX. The A03 probe compares INDEX
@@ -2640,6 +2653,18 @@ async def search_code(query: str = "", path: str = "", project_path: str = "",
         response["skipped_large_listed"] = producer_payload["skipped_large_listed"]
         response["skipped_large_hint"] = producer_payload["skipped_large_hint"]
         response["max_file_bytes"] = text_record_cap
+    # SNAPSHOT-LOCK (TOOLA 2026-11-29): surface quarantined omissions carried by
+    # the served manifest. A genuinely unreadable SOURCE file (held lock / ACL)
+    # must not be silently hidden behind a successful search -- the caller sees
+    # which paths were omitted and why, mirroring the write path's diagnostics
+    # (code_tools._update_cache_after_write).
+    if producer_payload.get("snapshot_omitted_files"):
+        response["snapshot_omitted_files"] = producer_payload["snapshot_omitted_files"]
+        response["snapshot_omitted_count"] = len(producer_payload["snapshot_omitted_files"])
+        response["snapshot_omitted_hint"] = (
+            "Snapshot excludes unreadable source files listed in snapshot_omitted_files "
+            "(held lock / transient ACL). Results cover every readable file; omitted "
+            "sources remain on disk and are retried on the next publish.")
     # A03: search_code serves an immutable published snapshot that is NOT reconciled
     # against disk for files changed OUTSIDE [A] (native edit / git checkout / IDE).
     # A 0-hit over a stale snapshot is therefore INCONCLUSIVE ("khong ket luan duoc"),

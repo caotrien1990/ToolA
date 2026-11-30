@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from orchestrator.skip_rules import should_skip_dir
+from orchestrator.skip_rules import should_skip_dir, should_skip_dir_path
 
 
 CACHE_DIR_NAME = ".orchestrator_cache"
@@ -313,12 +313,18 @@ def capture_stable_file(
     try:
         resolved = candidate.resolve(strict=True)
     except FileNotFoundError as exc:
-        raise SnapshotCaptureChanged(f"source disappeared before capture: {candidate}") from exc
+        _changed = SnapshotCaptureChanged(f"source disappeared before capture: {candidate}")
+        # SNAPSHOT-LOCK: structured mode signal so publish_snapshot can separate
+        # the skippable UNREADABLE/disappeared modes from the pinned CHANGING
+        # abort without fragile substring matching.
+        _changed.capture_mode = "disappeared"
+        raise _changed from exc
     if not resolved.is_relative_to(root):
         raise SnapshotIntegrityError(f"snapshot source escapes project root: {candidate}")
     relative = _normalize_relative_path(candidate.relative_to(root).as_posix())
 
     last_error = "source changed during capture"
+    last_mode = "changing"
     for _ in range(max(1, int(retries))):
         if watchdog:
             watchdog.checkpoint("snapshot_capture")
@@ -333,6 +339,7 @@ def capture_stable_file(
             after = candidate.stat()
         except (FileNotFoundError, PermissionError, OSError) as exc:
             last_error = str(exc)
+            last_mode = "unreadable"
             continue
         signatures_match = (
             _stat_signature(before) == _stat_signature(middle) == _stat_signature(after)
@@ -353,7 +360,13 @@ def capture_stable_file(
                 payload=payload,
             )
         last_error = f"metadata or bytes changed for {relative}"
-    raise SnapshotCaptureChanged(f"could not capture a stable version of {relative}: {last_error}")
+        last_mode = "changing"
+    _changed = SnapshotCaptureChanged(f"could not capture a stable version of {relative}: {last_error}")
+    # SNAPSHOT-LOCK: structured mode signal ("changing" = pinned abort,
+    # "unreadable" = skippable quarantine). The message text is UNCHANGED: the
+    # SD-4 classifier maps it to SNAPSHOT_CAPTURE_RACE and pinned tests match it.
+    _changed.capture_mode = last_mode
+    raise _changed
 
 
 def _stable_index(index: dict[str, Any] | None) -> dict[str, Any]:
@@ -962,6 +975,12 @@ def publish_snapshot(
         raise FileNotFoundError(f"project root does not exist: {root}")
     include_file = include_file or (lambda path: path.is_file())
     skip_dir = skip_dir or _default_skip_dir
+    # F-A11 (TOOLA 2026-11-29 round 2): skip_dir is a NAME-ONLY overlay. The
+    # authoritative content-marker decision (should_skip_dir_path: pyvenv.cfg /
+    # git-worktree) is asked by the walk itself on the REAL candidate path
+    # (walk_path / dirname), exactly like the INDEX walks -- so every publish
+    # walk, including callers that pass no gate, answers the same directory
+    # question at every depth.
     store = snapshot_store_path(root)
 
     project_lock = (
@@ -1028,6 +1047,54 @@ def publish_snapshot(
                             _prior_by_path[_p] = _rec
                 _fresh_blobs: set[str] = set()
                 captured: list[CapturedFile] = []
+                # SNAPSHOT-LOCK (TOOLA 2026-11-29): per-publish quarantine ledger
+                # (path -> reason). SEEDED with every still-effective omission --
+                # the authoritative INDEX's snapshot_omitted_files on the write
+                # path, the prior manifest's on the search path -- so a file that
+                # stays quarantined is surfaced on EVERY later generation, not
+                # only the one whose capture failed. This publish's failed
+                # captures add/overwrite entries; a successful capture or source
+                # removal clears them (self-heal, below). Applied to the passed
+                # INDEX before validation (write path) and carried into the
+                # manifest identity (both paths). Reuses the existing
+                # snapshot_omitted_files mechanism.
+                omissions: dict[str, str] = {}
+                _index_files = index.get("files") if isinstance(index, dict) else None
+                _seed_omissions = (
+                    index.get("snapshot_omitted_files") if isinstance(index, dict)
+                    else (_cur_manifest or {}).get("snapshot_omitted_files")
+                )
+                if isinstance(_seed_omissions, dict):
+                    for _rel, _reason in _seed_omissions.items():
+                        try:
+                            omissions[_normalize_relative_path(str(_rel))] = str(_reason)
+                        except SnapshotIntegrityError:
+                            continue
+                _seed_keys = set(omissions)
+
+
+                def _quarantine_capture(relative: str, exc: Exception) -> None:
+                    omissions[relative] = str(exc)
+                    if isinstance(_index_files, dict):
+                        # Drop the file from the INDEX side BEFORE
+                        # _validate_index_against_records so INDEX/manifest
+                        # set-equality holds by construction. Slash-variant keys
+                        # are tolerated exactly like _index_apply_patch.
+                        for _variant in {relative, relative.replace("/", "\\")}:
+                            _index_files.pop(_variant, None)
+                            if isinstance(index.get("snapshot_omitted_files"), dict):
+                                index["snapshot_omitted_files"].pop(_variant, None)
+                        index.setdefault("snapshot_omitted_files", {})[relative] = str(exc)
+
+                def _capture_is_quarantinable(exc: SnapshotCaptureChanged) -> bool:
+                    # Structured mode signal attached by capture_stable_file:
+                    # "unreadable" (OS error on read/stat) and "disappeared"
+                    # (source vanished before capture) are skippable; "changing"
+                    # (metadata/bytes moved during capture) MUST re-raise --
+                    # pinned by test_file_that_changes_during_capture_aborts_publish.
+                    # An exception without the attribute is NOT trusted as
+                    # skippable (fail loud, never a catch-all).
+                    return getattr(exc, "capture_mode", None) in {"unreadable", "disappeared"}
                 _fast = changed_paths is not None and bool(_prior_by_path)
                 if _fast:
                     # Walk-avoidance fast path: reuse every prior manifest record and apply
@@ -1035,10 +1102,28 @@ def publish_snapshot(
                     # removed). No os.walk -> O(changed) instead of O(repo). If the prior
                     # manifest is incompatible with `index`, the validators below raise and
                     # the caller falls back to a full walk, so this can never mis-publish.
-                    _records_by_key: dict[str, dict] = {
-                        _normalize_relative_path(str(_r.get("path") or "")): dict(_r)
-                        for _r in _prior_by_path.values()
-                    }
+                    _records_by_key: dict[str, dict] = {}
+                    for _r in _prior_by_path.values():
+                        _rkey = _normalize_relative_path(str(_r.get("path") or ""))
+                        # TOOLA-50MUSE migration (2026-11-29): a record the
+                        # caller now EXCLUDES (include_file answers False --
+                        # e.g. the watcher-IPC family) must leave the manifest
+                        # on the next publish, not ride the verbatim reuse
+                        # forever. Only records failing the gate are dropped;
+                        # every still-scannable record keeps the O(changed)
+                        # reuse. The caller-side INDEX sweep
+                        # (_reconcile_external_files / _snapshot_pending_changes)
+                        # removes the matching INDEX entry, so the file-set
+                        # validator sees equal sets without a full walk.
+                        try:
+                            _rpath = root / _rkey
+                            _keep = (not _rpath.is_symlink()
+                                     and _rpath.resolve().is_relative_to(root)
+                                     and include_file(_rpath))
+                        except (OSError, ValueError):
+                            _keep = False
+                        if _keep:
+                            _records_by_key[_rkey] = dict(_r)
                     for position, (_rel, _kind) in enumerate(changed_paths.items(), 1):
                         if watchdog:
                             watchdog.progress("snapshot_capture", completed=position,
@@ -1050,6 +1135,10 @@ def publish_snapshot(
                             continue
                         if str(_kind).lower() == "removed":
                             _records_by_key.pop(_key, None)
+                            # SNAPSHOT-LOCK: source removal clears the manifest
+                            # ledger entry. The INDEX-side map stays owned by the
+                            # caller's cache machinery (remove_file_cache).
+                            omissions.pop(_key, None)
                             continue
                         _cand = root / _key
                         try:
@@ -1062,8 +1151,19 @@ def publish_snapshot(
                         except (OSError, ValueError):
                             _records_by_key.pop(_key, None)
                             continue
-                        _item = capture_stable_file(root, _cand, deadline_at=deadline_at,
-                                                    watchdog=watchdog)
+                        try:
+                            _item = capture_stable_file(root, _cand, deadline_at=deadline_at,
+                                                        watchdog=watchdog)
+                        except SnapshotCaptureChanged as exc:
+                            if not _capture_is_quarantinable(exc):
+                                raise
+                            # SNAPSHOT-LOCK: same per-file quarantine as the full
+                            # walk below -- drop the stale prior record so the
+                            # unreadable file leaves the manifest, and record the
+                            # omission. CHANGING still re-raises (pinned abort).
+                            _records_by_key.pop(_key, None)
+                            _quarantine_capture(_key, exc)
+                            continue
                         _write_blob(store, _item.record["blob_sha256"], _item.payload, deadline_at=deadline_at)
                         _fresh_blobs.add(_item.record["blob_sha256"])
                         _records_by_key[_normalize_relative_path(_item.record["path"])] = _item.record
@@ -1075,9 +1175,16 @@ def publish_snapshot(
                     safe_dirs: list[str] = []
                     for dirname in sorted(dirs, key=lambda item: (item.casefold(), item)):
                         _check_deadline(deadline_at, "snapshot tree walk")
-                        if skip_dir(dirname):
-                            continue
                         candidate = walk_path / dirname
+                        # F-A11 (TOOLA 2026-11-29 round 2): ONE directory
+                        # predicate with the INDEX walks, asked on the REAL
+                        # candidate path (walk_path / dirname) -- never a
+                        # root/name reconstruction, which judged a NESTED dir
+                        # by a root-level namesake (missed nested markers,
+                        # wrongly skipped nested plain namesakes). skip_dir
+                        # stays the caller name-only overlay on top.
+                        if skip_dir(dirname) or should_skip_dir_path(candidate, root):
+                            continue
                         try:
                             if candidate.is_symlink() or not candidate.resolve().is_relative_to(root):
                                 continue
@@ -1120,12 +1227,28 @@ def publish_snapshot(
                         if reused is not None:
                             captured.append(reused)
                         else:
-                            item = capture_stable_file(
-                                root,
-                                candidate,
-                                deadline_at=deadline_at,
-                                watchdog=watchdog,
-                            )
+                            try:
+                                item = capture_stable_file(
+                                    root,
+                                    candidate,
+                                    deadline_at=deadline_at,
+                                    watchdog=watchdog,
+                                )
+                            except SnapshotCaptureChanged as exc:
+                                if not _capture_is_quarantinable(exc):
+                                    raise
+                                # SNAPSHOT-LOCK: an UNREADABLE source (held lock /
+                                # transient ACL) or a vanished source must not abort
+                                # the whole publish. Quarantine ONLY this file via
+                                # the existing snapshot_omitted_files mechanism;
+                                # the CHANGING mode re-raised above keeps the
+                                # pinned abort. Deadline/integrity/collision
+                                # exceptions are not SnapshotCaptureChanged and
+                                # still propagate untouched.
+                                _rel = _normalize_relative_path(
+                                    candidate.relative_to(root).as_posix())
+                                _quarantine_capture(_rel, exc)
+                                continue
                             _write_blob(
                                 store,
                                 item.record["blob_sha256"],
@@ -1138,6 +1261,24 @@ def publish_snapshot(
                 _check_deadline(deadline_at, "snapshot manifest build")
                 captured.sort(key=lambda item: (item.record["path"].casefold(), item.record["path"]))
                 records = [item.record for item in captured]
+                # SNAPSHOT-LOCK self-heal: a source captured into THIS generation
+                # (fresh capture or stat-reuse) is no longer quarantined -- drop
+                # its carried-forward omission from the manifest ledger. The
+                # INDEX-side snapshot_omitted_files map is owned by the caller's
+                # cache machinery (build_index / _index_apply_patch /
+                # _reconcile_external_files); publish never clears it, because a
+                # snapshot-layer capture succeeding does not prove the caller's
+                # cache error is resolved. On the search path (index=None) a
+                # CARRIED-FORWARD entry whose source vanished from disk is
+                # dropped too (nothing left to disclose); an omission recorded
+                # by THIS publish is always surfaced, including "disappeared".
+                _captured_keys = {_record["path"].casefold() for _record in records}
+                for _rel in list(omissions):
+                    if _rel.casefold() in _captured_keys:
+                        omissions.pop(_rel, None)
+                    elif (index is None and _rel in _seed_keys
+                          and not (root / _rel).exists()):
+                        omissions.pop(_rel, None)
                 _validate_manifest_paths(records)
                 stable_index, index_authoritative = _validate_index_against_records(index, records)
                 index_bytes = _canonical_json_bytes(stable_index)
@@ -1151,6 +1292,19 @@ def publish_snapshot(
                     "index_sha256": index_sha256,
                     "index_authoritative": index_authoritative,
                 }
+                # SNAPSHOT-LOCK (TOOLA 2026-11-29): the manifest identity carries
+                # every STILL-EFFECTIVE omission (path -> reason): seeded from the
+                # authoritative INDEX (write path) or the prior manifest (search
+                # path), plus this publish's failed captures, minus self-healed /
+                # removed sources. The search path surfaces them from the pinned
+                # manifest, so an unreadable SOURCE file is never silently hidden
+                # on ANY later generation. Absent when empty, so a clean publish
+                # keeps the pre-fix identity bytes (same snapshot id for the same
+                # content).
+                if omissions:
+                    identity["snapshot_omitted_files"] = {
+                        _rel: omissions[_rel] for _rel in sorted(omissions)
+                    }
                 snapshot_id = f"v1-{_sha256_bytes(_canonical_json_bytes(identity))}"
                 manifest = dict(identity)
                 manifest["snapshot_id"] = snapshot_id

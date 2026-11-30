@@ -52,7 +52,7 @@ from orchestrator.skip_rules import (  # noqa: E402
     DOT_DIRS_SEARCHABLE,
     SKIP_DIRS,
     ignored_directory_name,
-    should_skip_dir,
+    should_skip_dir,  # noqa: F401  (public re-export; CAN-042 consumers import it from here)
     should_skip_dir_path,
 )
 
@@ -210,6 +210,347 @@ def _clear_current_snapshot_best_effort(project_root: Path) -> None:
     except OSError as exc:
         logging.warning("_clear_current_snapshot_best_effort: %s", exc)
 
+def _targeted_repair_caps() -> tuple[int, int, float]:
+    """Bounds for ONE targeted snapshot repair (design d, TOOLA slow-write fix).
+
+    The repair recaptures ONLY the files whose INDEX entry disagrees with the
+    CURRENT manifest records. A small mismatch set (a few externally-changed
+    volatile files) is cheap to repair and retry; a large one means the snapshot
+    is broadly incompatible, and the EXISTING loud full-walk/fail policy is the
+    right answer. Env-tunable, same parse/clamp shape as the publish deadline:
+    ORCH_TARGETED_REPAIR_MAX_FILES (default 64), ORCH_TARGETED_REPAIR_MAX_BYTES
+    (default 8 MiB of on-disk bytes to recapture), ORCH_TARGETED_REPAIR_BUDGET_S
+    (default 15 s wall clock for pin + mismatch scan + recapture). A non-positive
+    cap DISABLES targeted repair entirely (fall through to the existing policy).
+    """
+    try:
+        max_files = int(float(os.environ.get("ORCH_TARGETED_REPAIR_MAX_FILES", "64") or 64))
+    except (TypeError, ValueError):
+        max_files = 64
+    try:
+        max_bytes = int(float(os.environ.get("ORCH_TARGETED_REPAIR_MAX_BYTES", str(8 * 1024 * 1024)) or 8 * 1024 * 1024))
+    except (TypeError, ValueError):
+        max_bytes = 8 * 1024 * 1024
+    try:
+        budget_s = float(os.environ.get("ORCH_TARGETED_REPAIR_BUDGET_S", "15") or 15)
+    except (TypeError, ValueError):
+        budget_s = 15.0
+    return max_files, max_bytes, budget_s
+
+
+def _snapshot_mismatch_rels(index: dict, records: list) -> set:
+    """INDEX vs CURRENT-manifest disagreement (source 1 of the mismatch set).
+
+    SAME semantics as search_snapshots._validate_index_against_records
+    (:368-410): normalized file-set equality, INDEX hash in {index_hash, sha256},
+    size equality, mtime within 1e-6. Pure comparison of the two data structures
+    — NO disk reads, NO exception-text parsing. A structurally invalid
+    record/entry marks its path mismatched so the repair recaptures it from disk
+    instead of guessing. The disk-vs-INDEX scan of declared changed_paths
+    (source 2, the volatile-file defect) is done separately under the repair
+    caps so a beyond-cap set never triggers O(bytes) hashing.
+    """
+    mismatch: set = set()
+    index_files = index.get("files")
+    if not isinstance(index_files, dict):
+        index_files = {}
+    record_map: dict = {}
+    for record in records:
+        try:
+            rel = search_snapshots._normalize_relative_path(str(record.get("path") or ""))
+        except Exception:
+            continue
+        key = rel.casefold()
+        if key in record_map:
+            # Duplicate/colliding manifest path: the validator raises
+            # SnapshotPathCollision, which targeted repair cannot fix.
+            mismatch.add(rel)
+            continue
+        record_map[key] = (rel, record)
+    index_map: dict = {}
+    for raw_rel, info in index_files.items():
+        try:
+            rel = search_snapshots._normalize_relative_path(str(raw_rel))
+        except Exception:
+            continue
+        key = rel.casefold()
+        if key in index_map:
+            mismatch.add(rel)
+            continue
+        index_map[key] = (rel, info)
+    for key in set(index_map) ^ set(record_map):
+        rel = (index_map.get(key) or record_map.get(key))[0]
+        mismatch.add(rel)
+    for key in set(index_map) & set(record_map):
+        rel, info = index_map[key]
+        _, record = record_map[key]
+        if not isinstance(info, dict):
+            mismatch.add(rel)
+            continue
+        try:
+            indexed_hash = str(info.get("hash") or "")
+            accepted = {record["index_hash"], record["sha256"]}
+            size_ok = int(info["size_bytes"]) == int(record["size"])
+            mtime_ok = abs(float(info["mtime"]) - float(record["mtime"])) <= 1e-6
+        except (KeyError, TypeError, ValueError):
+            mismatch.add(rel)
+            continue
+        if indexed_hash not in accepted or not size_ok or not mtime_ok:
+            mismatch.add(rel)
+    return mismatch
+
+
+def _file_content_hashes(path: Path) -> tuple:
+    """(md5, sha256) of a file's bytes in ONE read. The publish validator accepts
+    an INDEX hash equal to EITHER the md5 (index_hash) or the sha256 of the
+    captured bytes, so a disk-vs-INDEX comparison must accept both too."""
+    md5 = hashlib.md5()
+    sha = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            md5.update(chunk)
+            sha.update(chunk)
+    return md5.hexdigest(), sha.hexdigest()
+
+
+def _targeted_snapshot_repair(project_root: Path, index: dict, changed_paths: dict,
+                              publish, watchdog=None, stats: dict | None = None) -> str | None:
+    """Bounded targeted reconcile after a fast-path SnapshotIntegrityError.
+
+    Design d (TOOLA slow-write fix, 2026-11-29): the fast publish reuses prior
+    manifest records for every file except changed_paths, so a FEW externally
+    rewritten (volatile) files make the validator raise and the old fallback
+    _publish(None) full walk re-fails on churn (O(repo), 8-36 s measured live).
+    The mismatch set is computed from data (never exception text): INDEX vs the
+    CURRENT manifest (same semantics as _validate_index_against_records) PLUS
+    declared changed paths whose disk bytes disagree with their INDEX entry.
+    Within the caps each mismatched path is recaptured (exists+scannable ->
+    write_file_cache; absent/ignored -> remove_file_cache; a FAILED capture of a
+    still-present file is QUARANTINED into snapshot_omitted_files with its reason
+    via _index_apply_patch, never silently dropped), ALL patches are applied via
+    update_index_batch ONCE, the repaired paths are added to changed_paths, and
+    the fast publish is retried ONCE. Returns the new snapshot_id on success;
+    None means "not repaired" and the caller runs the EXISTING full-walk /
+    clear-CURRENT / re-raise policy. `stats["recaptured"]` is set True ONLY when
+    the batch actually ran, so the caller can distinguish a real repair+retry
+    failure from a beyond-cap / cap-disabled refusal. Never a silent success.
+    SnapshotDeadlineExceeded propagates (fail loud, never repaired here). The
+    every-50 full refresh and the periodic external reconcile stay the
+    authoritative backstop; this helper never replaces them.
+
+    Bounding (P1-2): the file cap is checked BEFORE any disk hashing; the byte
+    cap is computed from stat() sizes BEFORE any recapture or content hash; the
+    wall-clock budget is checked after each capture, before the batch and before
+    the retry (write_file_cache takes no deadline parameter).
+    """
+    max_files, max_bytes, budget_s = _targeted_repair_caps()
+    if max_files <= 0 or max_bytes <= 0 or budget_s <= 0:
+        return None
+    budget_end = time.monotonic() + budget_s
+    try:
+        # Same CURRENT read as _snapshot_pending_changes: pin under a bounded
+        # deadline, records keyed by relative path. No CURRENT -> no repair.
+        with search_snapshots.pin_current_snapshot(
+                project_root, deadline_at=min(budget_end, time.monotonic() + _publish_snapshot_deadline_seconds())) as pin:
+            records = list(pin.manifest.get("files") or [])
+    except search_snapshots.SnapshotDeadlineExceeded:
+        raise
+    except Exception as exc:
+        logging.warning("targeted snapshot repair: CURRENT unavailable for %s: %s", project_root, exc)
+        return None
+    root = Path(project_root).resolve()
+    index_files = index.get("files") if isinstance(index.get("files"), dict) else {}
+    mismatch = _snapshot_mismatch_rels(index, records)
+    # File cap BEFORE any disk hashing of declared changed paths (source 2).
+    if len(mismatch) > max_files:
+        logging.warning(
+            "targeted snapshot repair: mismatch set %d files exceeds cap %d for %s; falling through to full-walk/fail policy",
+            len(mismatch), max_files, project_root)
+        return None
+    # Source 2: declared changed paths whose DISK bytes disagree with their INDEX
+    # entry. stat-only first (size/mtime); content hashing is deferred until the
+    # file AND byte caps have been checked, so a beyond-cap set never reads bytes.
+    hash_candidates: list = []
+    for raw_rel in changed_paths:
+        try:
+            rel = search_snapshots._normalize_relative_path(str(raw_rel))
+        except Exception:
+            continue
+        if rel in mismatch:
+            continue
+        info = index_files.get(raw_rel)
+        if not isinstance(info, dict):
+            info = index_files.get(rel)
+        path = root / rel
+        try:
+            present = path.is_file() and not path.is_symlink() and _should_scan_file(path, root)
+        except OSError:
+            present = False
+        if not present:
+            # Absent/ignored: a removal recapture reconciles it; only flag when
+            # INDEX still carries an entry (otherwise nothing to repair).
+            if isinstance(info, dict):
+                mismatch.add(rel)
+            continue
+        if not isinstance(info, dict):
+            mismatch.add(rel)
+            continue
+        try:
+            stat = path.stat()
+            stat_stale = (
+                int(info.get("size_bytes") or -1) != stat.st_size
+                or abs(float(info.get("mtime") or 0) - stat.st_mtime) > 1e-6
+            )
+        except (OSError, TypeError, ValueError):
+            stat_stale = True
+        if stat_stale:
+            mismatch.add(rel)
+        else:
+            # size+mtime agree with INDEX; only a content hash can reveal a
+            # same-stat rewrite. Defer the read until the caps are checked.
+            hash_candidates.append((rel, path, info))
+    if len(mismatch) + len(hash_candidates) > max_files:
+        logging.warning(
+            "targeted snapshot repair: mismatch set %d files exceeds cap %d for %s; falling through to full-walk/fail policy",
+            len(mismatch) + len(hash_candidates), max_files, project_root)
+        return None
+    # Byte cap from stat() sizes BEFORE any recapture or content hash.
+    total_bytes = 0
+    sized: list = []
+    for rel in sorted(mismatch):
+        path = root / rel
+        try:
+            if path.is_file() and not path.is_symlink() and _should_scan_file(path, root):
+                size = path.stat().st_size
+            else:
+                size = 0
+        except OSError:
+            size = 0
+        total_bytes += size
+        sized.append((rel, path, size))
+    for rel, path, _info in hash_candidates:
+        try:
+            total_bytes += path.stat().st_size
+        except OSError:
+            pass
+    if total_bytes > max_bytes:
+        logging.warning(
+            "targeted snapshot repair: mismatch set %d bytes exceeds cap %d for %s; falling through to full-walk/fail policy",
+            total_bytes, max_bytes, project_root)
+        return None
+    # Now (and only now) hash the deferred candidates; accept md5 OR sha256 like
+    # the validator does.
+    for rel, path, info in hash_candidates:
+        if time.monotonic() > budget_end:
+            logging.warning(
+                "targeted snapshot repair: wall-clock budget %.1fs exhausted for %s during mismatch scan; falling through",
+                budget_s, project_root)
+            return None
+        try:
+            disk_md5, disk_sha256 = _file_content_hashes(path)
+            stale = str(info.get("hash") or "") not in {disk_md5, disk_sha256}
+        except (OSError, TypeError, ValueError):
+            stale = True
+        if stale:
+            mismatch.add(rel)
+            sized.append((rel, path, path.stat().st_size if path.exists() else 0))
+    if not mismatch:
+        # The validator rejected something this comparison cannot express
+        # (e.g. a non-files INDEX shape); nothing bounded to repair.
+        logging.warning("targeted snapshot repair: empty mismatch set for %s; falling through", project_root)
+        return None
+    pending_updates: list = []
+    repaired: list = []
+    removed: list = []
+    quarantined: list = []
+    try:
+        for rel, path, _size in sized:
+            if time.monotonic() > budget_end:
+                logging.warning(
+                    "targeted snapshot repair: wall-clock budget %.1fs exhausted for %s after %d/%d files; falling through",
+                    budget_s, project_root, len(repaired) + len(removed) + len(quarantined), len(sized))
+                return None
+            if watchdog:
+                watchdog.checkpoint("targeted_snapshot_repair")
+            try:
+                scannable = (path.exists() and not path.is_symlink()
+                             and _should_scan_file(path, root))
+            except OSError:
+                scannable = False
+            if scannable:
+                metadata = write_file_cache(str(path), str(root))
+                failed = bool(metadata.get("error") or not metadata.get("hash"))
+                if failed:
+                    # P1-1: the source STILL EXISTS but its capture failed. Keep
+                    # the error sidecar and QUARANTINE it (removed=False lets
+                    # _index_apply_patch record snapshot_omitted_files with the
+                    # reason, exactly like build_index). The fast publish drops
+                    # the record via changed_paths="removed" + the omission filter;
+                    # the file is disclosed as omitted, never silently lost.
+                    pending_updates.append((metadata, False))
+                    quarantined.append(rel)
+                    changed_paths[rel] = "removed"
+                else:
+                    pending_updates.append((metadata, False))
+                    repaired.append(rel)
+                    changed_paths[rel] = "modified"
+            else:
+                # Truly absent/ignored: remove the cache entry and the record.
+                remove_file_cache(str(path), str(root))
+                pending_updates.append(({"file": rel}, True))
+                removed.append(rel)
+                changed_paths[rel] = "removed"
+            if time.monotonic() > budget_end:
+                logging.warning(
+                    "targeted snapshot repair: wall-clock budget %.1fs exhausted for %s after capture; falling through",
+                    budget_s, project_root)
+                return None
+        if pending_updates:
+            if time.monotonic() > budget_end:
+                logging.warning(
+                    "targeted snapshot repair: wall-clock budget %.1fs exhausted for %s before batch; falling through",
+                    budget_s, project_root)
+                return None
+            # ONE batch INDEX update for the whole repair (O(N+M), not N rewrites).
+            # update_index_batch loads INDEX.json from disk, applies the patches
+            # and writes it back; it does NOT mutate the caller's in-memory dict.
+            # The retry publish closes over THAT dict, so mirror the repaired
+            # entries into it (same _index_apply_patch the batch uses) — otherwise
+            # the retry re-validates the OLD stale hashes and fails again.
+            updated = update_index_batch(root, pending_updates)
+            for cache_data, was_removed in pending_updates:
+                _index_apply_patch(index, cache_data, was_removed)
+            index["generated_at"] = updated.get("generated_at")
+            if stats is not None:
+                stats["recaptured"] = True
+    except search_snapshots.SnapshotDeadlineExceeded:
+        raise
+    except Exception as exc:
+        logging.warning("targeted snapshot repair: recapture failed for %s: %s; falling through", project_root, exc)
+        return None
+    logging.info(
+        "targeted snapshot repair: recaptured %d, removed %d, quarantined %d, residue %d for %s; retrying fast publish once",
+        len(repaired), len(removed), len(quarantined),
+        len(mismatch) - len(repaired) - len(removed) - len(quarantined), project_root)
+    if time.monotonic() > budget_end:
+        logging.warning(
+            "targeted snapshot repair: wall-clock budget %.1fs exhausted for %s before retry; falling through",
+            budget_s, project_root)
+        return None
+    if stats is not None:
+        stats["retry_attempted"] = True
+    try:
+        snapshot_id = publish(changed_paths)
+    except search_snapshots.SnapshotDeadlineExceeded:
+        raise
+    except Exception as exc:
+        if stats is not None:
+            stats["retry_failed"] = True
+        logging.warning(
+            "targeted snapshot repair: retry publish still failed for %s (%s); falling through to full-walk/fail policy",
+            project_root, exc)
+        return None
+    return snapshot_id
 
 def _publish_search_snapshot(project_root: Path, index: dict, changed_paths: dict | None = None,
                              allow_full_walk: bool = True, watchdog=None) -> str:
@@ -237,12 +578,18 @@ def _publish_search_snapshot(project_root: Path, index: dict, changed_paths: dic
             # exist, or a project that ignores a tree gets it dropped from one
             # walk and kept in the other -- which is the INDEX/manifest set
             # mismatch that _validate_index_against_records raises on.
+            # F-A11 (TOOLA 2026-11-29 round 2): the publish walk itself asks
+            # should_skip_dir_path on the REAL candidate path (the predicate the
+            # INDEX walks prune with); skip_dir here is only the name-only
+            # overlay, so a root/name rebind can no longer judge a NESTED dir
+            # by a root-level namesake.
             skip_dir=functools.partial(should_skip_dir, project_root=project_root),
             index=index,
             changed_paths=cp,
             deadline_at=deadline_at,
             watchdog=watchdog,
         )
+    repair_attempted = False
     try:
         snapshot_id = _publish(changed_paths)
     except search_snapshots.SnapshotDeadlineExceeded:
@@ -250,32 +597,78 @@ def _publish_search_snapshot(project_root: Path, index: dict, changed_paths: dic
         # snapshot store is unhealthy (e.g. mislocated/oversized) — never silently
         # fall through to a full walk, which would just hit the same wall again.
         raise
-    except Exception:
+    except Exception as exc:
         # The walk-avoidance fast path is only valid when the prior snapshot is compatible
         # with `index` (same file set/filter). If it is not, the validators raised before
         # commit — fall back to an authoritative full walk (self-healing, never mis-publishes).
         # Deadline exceptions are handled above and must NOT reach here.
         #
-        # TOOLA-AHEALTHHUNG-R1: a first write to a project with no prior snapshot
-        # (or a write whose INDEX was just seeded) used to fall through to
-        # _publish(None) with a 180s deadline. That O(repo) walk ran inside
-        # write_new_file ON the asyncio loop and made /health miss 5 polls
-        # (~150s) -> auto_heal livez_ok_health_hung killed the process mid-write.
-        # Skip the full walk on that path; generate_project_map still walks.
-        if changed_paths is None:
-            raise
-        if not allow_full_walk:
-            # P13: the publish failed (usually SnapshotIntegrityError from a prior
-            # search-side snapshot whose record set predates this write) and the
-            # full-walk self-heal is disabled here (TOOLA-AHEALTHHUNG-R1). Leaving
-            # CURRENT pointing at the pre-write snapshot would make the next
-            # search_code silently serve the stale tree -- a file that exists on
-            # disk and in INDEX then reads as a clean 0-hit. Clearing CURRENT is
-            # O(1) (no repo walk): the next search republishes from disk itself.
-            _clear_current_snapshot_best_effort(project_root)
-            snapshot_id = ""
+        # TOOLA-SLOW-WRITE-FIX (design d, 2026-11-29): ONLY a SnapshotIntegrityError
+        # (the validator rejection) with a changed_paths fast attempt and a CURRENT
+        # manifest present enters targeted repair. Other exceptions (PermissionError,
+        # OSError, ...) keep the EXISTING fallback unchanged. The mismatch is usually
+        # a FEW externally-changed (volatile) files whose disk bytes are newer than
+        # both INDEX and the reused manifest records. Repair ONLY those files
+        # (O(mismatch), bounded) and retry the fast publish ONCE before the O(repo)
+        # full walk below, which re-fails on churn. Beyond the cap, or when the retry
+        # still fails, the EXISTING loud policy runs unchanged. changed_paths is None
+        # (authoritative full walk / periodic refresh) never enters targeted repair.
+        if isinstance(exc, search_snapshots.SnapshotIntegrityError) and isinstance(changed_paths, dict):
+            # stats distinguishes "retry actually ran AND failed" (retry_failed)
+            # from "batch ran but retry never ran" (budget exhausted before retry)
+            # and "beyond-cap / cap-disabled / no CURRENT" (no recapture). ONLY a
+            # real retry failure may refresh INDEX before the full-walk fallback.
+            repair_stats: dict = {}
+            repaired_id = _targeted_snapshot_repair(
+                project_root, index, changed_paths, _publish,
+                watchdog=watchdog, stats=repair_stats)
+            retry_failed = repair_stats.get("retry_failed") is True
+            if repaired_id is not None:
+                # Targeted success joins the SAME GC schedule as a normal publish
+                # (no early return before the GC block below).
+                snapshot_id = repaired_id
+            elif retry_failed and allow_full_walk:
+                # The repair recaptured the mismatched files into INDEX AND the
+                # retry publish ran and failed (residual churn). The authoritative
+                # full walk re-captures every file; refresh INDEX from disk FIRST
+                # so the walk agrees with the re-captured content by construction
+                # (the A30 invariant). Beyond-cap / cap-disabled / budget-exhausted-
+                # before-retry never reach this branch.
+                index = _reindex_from_disk(Path(project_root).resolve(), watchdog=watchdog)
+                snapshot_id = _publish(None)
+            elif not allow_full_walk:
+                # P13 / TOOLA-AHEALTHHUNG-R1: no full-walk self-heal here; clear
+                # CURRENT best-effort so the next search republishes from disk.
+                _clear_current_snapshot_best_effort(project_root)
+                snapshot_id = ""
+            else:
+                # Beyond-cap / cap-disabled / no CURRENT / batch-ran-but-retry-never-
+                # ran: the EXISTING loud full-walk fallback, UNCHANGED (no reindex —
+                # HEAD behavior).
+                snapshot_id = _publish(None)
         else:
-            snapshot_id = _publish(None)
+            # Non-integrity exception (PermissionError, OSError, ...) OR the
+            # authoritative full-walk path (changed_paths is None): EXISTING
+            # behavior, no targeted repair.
+            #
+            # TOOLA-AHEALTHHUNG-R1: a first write to a project with no prior snapshot
+            # (or a write whose INDEX was just seeded) used to fall through to
+            # _publish(None) with a 180s deadline. That O(repo) walk ran inside
+            # write_new_file ON the asyncio loop and made /health miss 5 polls
+            # (~150s) -> auto_heal livez_ok_health_hung killed the process mid-write.
+            # Skip the full walk on that path; generate_project_map still walks.
+            if changed_paths is None:
+                raise
+            if not allow_full_walk:
+                # P13: the publish failed and the full-walk self-heal is disabled
+                # here (TOOLA-AHEALTHHUNG-R1). Leaving CURRENT pointing at the
+                # pre-write snapshot would make the next search_code silently serve
+                # the stale tree. Clearing CURRENT is O(1) (no repo walk): the next
+                # search republishes from disk itself.
+                _clear_current_snapshot_best_effort(project_root)
+                snapshot_id = ""
+            else:
+                snapshot_id = _publish(None)
     # GC every _SNAPSHOT_GC_EVERY publishes rather than every write: it parses the retained
     # generation manifests + scans the blob store (O(generations x repo)), which is wasteful
     # to repeat on each single-file write. keep_last bounds accumulation between sweeps.
@@ -513,6 +906,16 @@ def _skip_reason(file_path: Path, project_root: str | Path | None = None) -> str
     if (file_path.suffix.lower() == ".lock"
             and any(part.lower() in RUNTIME_DATA_DIR_NAMES for part in file_path.parent.parts)):
         return "runtime_state_not_source"
+    # TOOLA-50MUSE (2026-11-29): room-watcher IPC state is runtime, not source.
+    # The _vm_room_v3.*.json family (ack.<seat> / presence.<seat>, any project)
+    # churns every ~2s; indexed, it re-opened the INDEX/manifest set mismatch on
+    # every write (retry_failed -> O(repo) _reindex_from_disk on the hot path).
+    # ONE rule here reaches every gate: build_index, _reconcile_external_files,
+    # _reindex_from_disk, the publish include_file lambdas and targeted repair all
+    # ask _should_scan_file -> _skip_reason.
+    if (file_path.name.startswith("_vm_room_v3.")
+            and file_path.suffix.lower() == ".json"):
+        return "runtime_ipc_not_source"
     if file_path.suffix.lower() in (".json", ".jsonl") and _is_data_json(
         file_path, _depth_below_root(file_path, project_root)
     ):
@@ -905,9 +1308,14 @@ def _cache_path(project_root: str, file_path: str) -> Path:
 
 
 def write_file_cache(file_path: str, project_root: str) -> dict:
-    if not _should_scan_file(Path(file_path), project_root):
+    # TOOLA-50MUSE r3: canonical gate (same predicate as _update_file_cache_locked).
+    # The input basename can be a symlink alias; _cache_path/analyze_file resolve
+    # to the real target, so the gate must ask about that target too -- else the
+    # IPC sidecar is regenerated under its canonical name behind a skipped alias.
+    canonical = Path(file_path).resolve()
+    if not _should_scan_file(canonical, project_root):
         return {
-            "file": _rel_path(file_path, project_root),
+            "file": _rel_path(canonical, project_root),
             "skipped": True,
             "reason": "ignored_by_project_map_filter",
         }
@@ -1084,6 +1492,17 @@ def build_index(project_root: str, timeout_s: float | None = None, watchdog=None
             continue
         rel = data.get("file")
         if not rel:
+            continue
+        # TOOLA-50MUSE round 2 (2026-11-29): a sidecar captured BEFORE an
+        # exclusion existed (watcher IPC, newly ignored trees) must not ride
+        # back into INDEX on every rebuild. Ask the SAME scan gate the walks
+        # ask; drop the stale sidecar so it cannot return. The error-sidecar
+        # disclosure branch below stays as-is.
+        if not _should_scan_file(project_root / rel, project_root):
+            try:
+                json_file.unlink()
+            except OSError:
+                pass
             continue
         if data.get("error") or not data.get("hash"):
             index.setdefault("snapshot_omitted_files", {})[rel] = str(
@@ -1627,19 +2046,37 @@ def _reconcile_external_files(project_root: Path, index: dict, changed_paths: di
     return index
 
 
-def _snapshot_pending_changes(project_root: Path, index: dict, changed_paths: dict) -> dict:
+def _snapshot_pending_changes(project_root: Path, index: dict, changed_paths: dict) -> tuple[dict, dict]:
     """Retry from the last PUBLISHED generation, not only the already-updated INDEX.
 
     Cache writes may succeed before publication fails. On retry disk and INDEX
     then agree, but CURRENT still needs those captures/removals. Preserve the
     previous generation until normal publication validators accept the repair.
+
+    Returns (changed_paths, index): the TOOLA-50MUSE migration sweep may drop
+    now-excluded INDEX entries (watcher IPC), so the caller must use the
+    returned INDEX for the publish that follows.
     """
+    # TOOLA-50MUSE migration (2026-11-29, round 2): an INDEX entry the scan
+    # gate now EXCLUDES (e.g. the watcher-IPC family) must leave INDEX AND
+    # manifest on the next write, not wait for the throttled external reconcile.
+    # CURRENT-INDEPENDENT: this sweep runs BEFORE the pin below, so a persisted
+    # pre-fix INDEX with NO CURRENT is cleaned too (the first full-walk publish
+    # then sees equal sets). Bounded by the INDEX size, same cost class as the
+    # drift loops below.
+    excluded = [rel for rel in list(index.get("files", {}))
+                if not _should_scan_file(project_root / rel, project_root)]
+    if excluded:
+        for rel in excluded:
+            remove_file_cache(str(project_root / rel), str(project_root))
+            changed_paths[rel] = "removed"
+        index = update_index_batch(project_root, [({"file": rel}, True) for rel in excluded])
     try:
         with search_snapshots.pin_current_snapshot(
                 project_root, deadline_at=time.monotonic() + _publish_snapshot_deadline_seconds()) as pin:
             records = {r["path"]: r for r in pin.manifest["files"]}
     except search_snapshots.SnapshotUnavailable:
-        return changed_paths
+        return changed_paths, index
     for rel, info in index.get("files", {}).items():
         record = records.get(rel)
         if (record is None
@@ -1649,7 +2086,7 @@ def _snapshot_pending_changes(project_root: Path, index: dict, changed_paths: di
             changed_paths[rel] = "modified"
     for rel in records.keys() - index.get("files", {}).keys():
         changed_paths[rel] = "removed"
-    return changed_paths
+    return changed_paths, index
 
 
 def update_file_cache(file_path: str, project_root: str) -> dict:
@@ -1678,7 +2115,12 @@ def _update_file_cache_locked(file_path: str, project_root: str) -> dict:
     invalidates exactly that file's entry; the rebuilt INDEX drops entries for files
     whose cache was removed.
     """
-    if not Path(file_path).exists() or not _should_scan_file(Path(file_path), project_root):
+    # TOOLA-50MUSE r3: judge the CANONICAL target, not the input spelling.
+    # A symlink alias to museroom/_vm_room_v3.*.json passed the basename gate,
+    # then _cache_path/analyze_file resolved it to the canonical IPC path and
+    # re-added it to the INDEX. One predicate, asked at the source.
+    canonical = Path(file_path).resolve()
+    if not canonical.exists() or not _should_scan_file(canonical, project_root):
         removed = remove_file_cache(file_path, project_root)
         metadata = {
             "file": _rel_path(file_path, project_root),
@@ -1751,7 +2193,7 @@ def _update_file_cache_locked(file_path: str, project_root: str) -> dict:
                 _index_cancelled = True
                 metadata["reconcile_cancelled"] = True
             if not _index_cancelled:
-                changed_paths = _snapshot_pending_changes(resolved_root, index, changed_paths)
+                changed_paths, index = _snapshot_pending_changes(resolved_root, index, changed_paths)
     _write_project_map_markdown(resolved_root, index)
     _write_project_context_markdown(resolved_root, index)
     if _index_cancelled:
@@ -2196,6 +2638,9 @@ def reconcile_search_snapshot_drift(project_root: str, *, scope: str = "",
     snapshot_id = search_snapshots.publish_snapshot(
         root,
         include_file=functools.partial(_should_scan_file, project_root=root),
+        # F-A11 (TOOLA 2026-11-29 round 2): the publish walk itself asks
+        # should_skip_dir_path on the REAL candidate path (same predicate the
+        # INDEX walks prune with); skip_dir here is only the name-only overlay.
         skip_dir=functools.partial(should_skip_dir, project_root=root),
         index=None,
         changed_paths=changed_paths,
