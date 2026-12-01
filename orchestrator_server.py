@@ -4944,6 +4944,85 @@ def _is_auth_token_error(lower: str) -> bool:
     return any(marker in lower for marker in _AUTH_TOKEN_MARKERS)
 
 
+def _timed_out_detail(result: dict, body: dict | None) -> str:
+    """F-B1 (2026-12-01): the SD-1 fallback used the bare constant "timed out",
+    recording neither the configured timeout nor the elapsed time. Both facts
+    are already available where the fallback runs -- timeout is a tool param in
+    the request body, duration_seconds is measured by the runner -- so name
+    them. Degrades to the old constant when neither fact is present.
+    """
+    parts = ["timed out"]
+    body = body if isinstance(body, dict) else {}
+    cfg = body.get("timeout")
+    if cfg is not None:
+        parts.append("configured timeout=%ss" % cfg)
+    elapsed = result.get("duration_seconds") if isinstance(result, dict) else None
+    if elapsed is not None:
+        parts.append("elapsed=%ss" % elapsed)
+    return "; ".join(parts)
+
+
+# ERRORNAME family fix (2026-12-01, claim TOOLA_ERRORNAME_MISLABEL_CLAIM_MUSE1_20261201):
+# the bare-substring branches below classified SCRIPT stdout/stderr (the SD-1
+# chain feeds it here whenever a tool sets no error_name) as TOOL schema/state
+# errors: a dir listing of "skill-backup-*" became BACKUP_REQUIRED, the JSON key
+# "stale_index": false became STALE_INDEX, an index-record 'mtime' dump became
+# FILE_CHANGED_OUTSIDE_ORCHESTRATOR, a TypeError traceback became
+# UNSUPPORTED_FIELD. SD-9 pattern: every repaired branch anchors to messages
+# ToolA itself writes (producer cited per tuple), never to a bare topic word.
+_SCRIPT_OUTPUT_MARKERS = ("traceback (most recent call last)", 'file "')
+
+_BACKUP_REQUIRED_MARKERS = (
+    # orchestrator_server backup gate: "Backup required before destructive changes"
+    "backup required before destructive changes",
+    # code_tools._destructive_backup_or_refusal: "Pre-run backup FAILED/raised ..."
+    "pre-run backup failed", "pre-run backup raised",
+)
+_STALE_INDEX_MARKERS = (
+    # code_tools query_index: "INDEX stale; refresh_project_map required ..."
+    # fileops/common.ensure_fresh_index: "Index stale; re-seed or cache_delta ..."
+    "index stale",
+    # SD-9-pinned short forms, kept verbatim (tests/test_token_classifier_sd9.py)
+    "stale index", "index needs refresh",
+    # code_tools query_index: "INDEX still stale after auto-refresh"
+    "index still stale",
+)
+_FILE_CHANGED_MARKERS = (
+    # write/core._file_changed_error: "File modified outside Orchestrator since ..."
+    "modified outside orchestrator", "changed outside orchestrator",
+)
+_PROJECT_PATH_MARKERS = (
+    # orchestrator_server session/backup gates:
+    # "Unable to determine project root; please provide project_path"
+    "please provide project_path", "unable to determine project root",
+    # EN-01 R2 (2026-12-01): broadened from "...to resolve" to the shared
+    # "project_path is required" stem -- write/core.delete_file:2755 answers
+    # "project_path is required when file_path is relative" with NO error_name
+    # (bare dict), so the classifier is its only namer. Covers copy_file's
+    # "...to resolve it" forms too; census scan: 0 mislabel reasons contain
+    # this stem (all 8 historical PPR mislabels stay TOOL_ERROR).
+    "project_path is required",
+    # tools_upgrade_p5: "Relative file_path requires absolute project_path"
+    "requires absolute project_path",
+)
+_UNSUPPORTED_FIELD_MARKERS = (
+    # dispatcher S4: "Unsupported field(s) for '<tool>': ..."
+    "unsupported field", "unsupported_fields",
+    # tools/search.py: "UNSUPPORTED_MODE: <mode>"
+    "unsupported mode", "unsupported_mode",
+    # code_tools run_project_test_script: "Unsupported runtime: <runtime>"
+    "unsupported runtime",
+    # code_tools run_project_command: "Unsupported shell_mode=<sm>"
+    "unsupported shell_mode",
+)
+_ACCESS_DENIED_MARKERS = (
+    # Python PermissionError str(): "[Errno 13] Permission denied: '<path>'"
+    "[errno 13] permission denied",
+    # code_tools workflow-state PermissionError reason; ToolA read prose
+    "permission denied reading", "permission denied while reading",
+)
+
+
 def _infer_error_name(tool_name: str, error: str, body: dict | None = None) -> str:
     lower = (error or "").lower()
     body = body if isinstance(body, dict) else {}
@@ -4951,10 +5030,10 @@ def _infer_error_name(tool_name: str, error: str, body: dict | None = None) -> s
     # SnapshotCaptureChanged, "could not capture a stable version of ...") can
     # carry "[Errno 13] Permission denied" when a live writer holds the source
     # file. That is TRANSIENT contention, not an ACL problem -- recognize it
-    # BEFORE the permission substring branch and name it retryable.
+    # BEFORE the permission branch and name it retryable.
     if "could not capture a stable version of" in lower:
         return "SNAPSHOT_CAPTURE_RACE"
-    if "permission denied" in lower:
+    if any(m in lower for m in _ACCESS_DENIED_MARKERS):
         return "FILE_ACCESS_DENIED"
     if _is_auth_token_error(lower):
         return "MUTATION_TOKEN_REQUIRED"
@@ -4962,22 +5041,28 @@ def _infer_error_name(tool_name: str, error: str, body: dict | None = None) -> s
         return "ACTIVE_SESSION_REQUIRED"
     if "session not found" in lower:
         return "SESSION_NOT_FOUND"
-    if "backup" in lower:
+    if any(m in lower for m in _BACKUP_REQUIRED_MARKERS):
         return "BACKUP_REQUIRED"
-    # R43.3 C2: precedence bug — Python `and` binds tighter than `or`, so previous
-    # form `"stale" or ("index" AND "refresh")` matched ANY error containing "stale".
-    # Add parens to require both "stale" context OR (index AND refresh) pair.
-    if ("stale" in lower and "index" in lower) or ("index" in lower and "refresh" in lower):
+    # R43.3 C2 history: `and` binds tighter than `or`; the repaired pair-substring
+    # form still fired on the JSON key "stale_index": false (an assertion that the
+    # index is NOT stale). Anchored to ToolA prose now; order unchanged.
+    if any(m in lower for m in _STALE_INDEX_MARKERS):
         return "STALE_INDEX"
-    if "changed outside" in lower or "mtime" in lower or "modified outside" in lower:
+    if any(m in lower for m in _FILE_CHANGED_MARKERS):
         return "FILE_CHANGED_OUTSIDE_ORCHESTRATOR"
     if "profile" in lower and "invalid" in lower:
         return "RUN_TEST_PROFILE_INVALID"
-    if "project_path" in lower or "project root" in lower:
+    if any(m in lower for m in _PROJECT_PATH_MARKERS):
         return "PROJECT_PATH_REQUIRED"
     if "dry_run" in body and tool_name in {"write_fix_html"}:
         return "UNSUPPORTED_DRY_RUN"
-    if "unexpected keyword argument" in lower or "unsupported" in lower:
+    # F-A1/F-A31: "unexpected keyword argument" is a Python TypeError signature.
+    # Inside script output (traceback / File " frames) it is the SCRIPT's call
+    # that failed, not this tool's schema. ToolA's own unsupported-field messages
+    # match the anchored markers regardless of surrounding context.
+    _script_output = any(m in lower for m in _SCRIPT_OUTPUT_MARKERS)
+    if (("unexpected keyword argument" in lower and not _script_output)
+            or any(m in lower for m in _UNSUPPORTED_FIELD_MARKERS)):
         return "UNSUPPORTED_FIELD"
     if "wrong arguments" in lower or "required positional argument" in lower:
         return "WRONG_ARGUMENTS"
@@ -6289,7 +6374,10 @@ def _ca_guidance(tool_name: str, error: str = "", body: dict | None = None,
     # on PowerShell parser errors ("Unexpected token") that are not auth failures.
     if _is_auth_token_error(lower_error):
         notes.insert(0, "Fetch GET /api/token via your configured ToolA base (ORCHESTRATOR_BASE_URL) and send X-Orchestrator-Token on mutating calls. Schema: toola-call schema <tool>.")
-    if "backup" in lower_error:
+    # ERRORNAME F-A28 (2026-12-01): the SAME anchored markers as the classifier
+    # (SD-9 both-sites pattern) -- a dir listing of "skill-backup-*" must not
+    # earn the backup_status note.
+    if any(m in lower_error for m in _BACKUP_REQUIRED_MARKERS):
         notes.insert(0, "Call backup_status first; if missing, ask the user before backup_project or use backup_override only after approval.")
     if "session" in lower_error:
         notes.insert(0, "Call open_session(session_title, project_path) before mutating tools.")
@@ -17848,7 +17936,7 @@ accepted_fields=sorted(accepted_fields),
                 # measured detail chain (error -> stderr -> warning -> stdout-tail
                 # -> exit_code) instead; it never returns "" (names the gap).
                 err_text = str(_result.get("error") or _result.get("reason")
-                               or ("timed out" if _result.get("timed_out")
+                               or (_timed_out_detail(_result, body) if _result.get("timed_out")
                                    else _error_detail_from_result(_result)))
                 err_name = _result.get("error_name") or _infer_error_name(tool_name, err_text, body)
                 # CAN-050: block the 2nd identical deterministic tool-body failure.
