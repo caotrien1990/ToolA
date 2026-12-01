@@ -1,5 +1,6 @@
 import functools
 import ast
+import ctypes
 import fnmatch
 import hashlib
 import json
@@ -51,7 +52,10 @@ PRESERVED_CACHE_DIRS = {"search_snapshots"}
 from orchestrator.skip_rules import (  # noqa: E402
     DOT_DIRS_SEARCHABLE,
     SKIP_DIRS,
+    SKIP_DIR_GLOBS,
     ignored_directory_name,
+    load_project_ignore,
+    name_matches_ignore,
     should_skip_dir,  # noqa: F401  (public re-export; CAN-042 consumers import it from here)
     should_skip_dir_path,
 )
@@ -779,8 +783,140 @@ def count_loc(lines: list[str], extension: str) -> int:
     return loc
 
 
+# TOOLA F-C10 LOOP FIX stage 1: root-string -> resolved-root memo for _rel_path.
+# Bounded like skip_rules._IGNORE_CACHE; a re-targeted junction mid-process is
+# the same accepted cost P14 D1 documents there.
+_REL_PATH_ROOT_CACHE: dict = {}
+_REL_PATH_ROOT_CACHE_MAX = 64
+
+
+def clear_rel_path_root_cache() -> None:
+    """Test seam: drop every memoized root resolution."""
+    _REL_PATH_ROOT_CACHE.clear()
+
+
 def _rel_path(file_path: str | Path, project_root: str | Path) -> str:
-    return str(Path(file_path).resolve().relative_to(Path(project_root).resolve())).replace("\\", "/")
+    # TOOLA F-C10 LOOP FIX stage 1 round 2 (2026-11-30, audit F1): the returned
+    # key must be the CANONICAL one HEAD's resolve+relative_to produced for
+    # EVERY spelling HEAD canonicalized -- a lexical slice alone returned
+    # "SRC/A.PY" for a case-variant input and kept "..", so a canonical
+    # omission/changed_paths key stopped matching (production failure).
+    # Design: inside a pinned publish the fast gate resolves each prior record
+    # ONCE for its containment guard (search_snapshots) and passes that already
+    # resolved path down as _resolved_hint; the membership check here reuses
+    # it (zero extra syscalls) and memoizes normcase(spelling) -> canonical
+    # spelling per publish, so analyze_file/update_file_cache callers holding
+    # the original spelling canonicalize for free. Outside a pin (or on a memo
+    # miss, or a spelling carrying "..", or a non-matching prefix such as a
+    # relative path / 8.3 alias / junction) the OLD resolve+relative_to form
+    # runs unchanged -- canonical by construction, never a lexical guess.
+    root_key = str(project_root)
+    resolved_root = _REL_PATH_ROOT_CACHE.get(root_key)
+    if resolved_root is None:
+        resolved_root = Path(project_root).resolve()
+        if len(_REL_PATH_ROOT_CACHE) >= _REL_PATH_ROOT_CACHE_MAX:
+            _REL_PATH_ROOT_CACHE.clear()
+        _REL_PATH_ROOT_CACHE[root_key] = resolved_root
+    file_str = str(file_path)
+    norm = os.path.normcase(file_str)
+    root_norm = os.path.normcase(str(resolved_root))
+    canon = getattr(_publish_ignore_pin, "canon", None)
+    if canon is not None:
+        # CR9 (round 6, leader-directed design): the canon memo keys on the
+        # PAIR (resolved-root identity, file spelling). A rootless key let a
+        # hit learned under root A answer an ask under an ANCESTOR or
+        # UNRELATED root B with A's stale relative key (production: full
+        # publish B with pin A active kept the omitted A/src/a.py). Same
+        # resolved root under a different case spelling still hits (same
+        # root_norm); a foreign root never hits; a root not containing the
+        # file has no entry and falls through to the ValueError fallback.
+        hit = canon.get((root_norm, norm))
+        if hit is not None:
+            return hit
+    prefix = str(resolved_root)
+    if not prefix.endswith(("\\", "/")):
+        prefix += os.sep
+    # The lexical slice is taken ONLY when the spelling is PROVABLY canonical:
+    # normcase-prefix match, no ".." segment (resolve() would collapse it), and
+    # EVERY component's case -- directories AND the final filename (CR5) --
+    # matches the on-disk spelling learned from an earlier resolve THIS publish.
+    # An unlearned or case-variant component, a ".." path, a relative input, an
+    # 8.3 alias or a junction prefix all bail to resolve -- never a lexical
+    # guess. The final component is NOT assumed case-exact: changed_paths /
+    # analyze_file / update_file_cache feed original spellings outside the
+    # manifest, so the leaf must be proven like any directory.
+    # CR6 (round 4): the memo key is a TUPLE of normcase parent components, so
+    # verifying a known chain costs one dict hit per component and NO prefix
+    # string rebuilding; the learner inserts only missing components.
+    # CR8 (round 5): the tuple is SEEDED with normcase(resolved_root), so a
+    # proof learned under root A can never verify a chain under root B (the
+    # auditor's two-root junction case: pin A active, _rel_path(B/src/a.py, B)
+    # must resolve B's junction, not reuse A's src proof).
+    dirs = getattr(_publish_ignore_pin, "dirs", None)
+    if dirs is not None and norm.startswith(os.path.normcase(prefix)):
+        remainder = file_str[len(prefix):]
+        parts = remainder.replace("\\", "/").split("/") if remainder else []
+        if parts and ".." not in parts:
+            canonical_parts = []
+            ok = True
+            walk: tuple = (root_norm,)
+            for part in parts:
+                lowered = part.lower()
+                learned = dirs.get((walk, lowered))
+                if learned is None or learned != part:
+                    ok = False
+                    break
+                canonical_parts.append(learned)
+                walk = walk + (os.path.normcase(lowered),)
+            if ok:
+                key = "/".join(canonical_parts)
+                canon[(root_norm, norm)] = key
+                return key
+    # Audit F2: the containment guard already resolved THIS record's original
+    # spelling and pinned it (set_publish_resolved_hint). Reuse that resolve
+    # for the canonical key instead of paying a second _getfinalpathname --
+    # the gate still asked include_file with the ORIGINAL path, so the ignore
+    # decision sees the same parent components HEAD saw. The hint is trusted
+    # only for the exact spelling the guard resolved this iteration.
+    hinted = _pinned_resolved_for(file_str)
+    resolved_file = hinted if hinted is not None else Path(file_str).resolve()
+    resolved_str = str(resolved_file)
+    # CR6: split the resolved spelling ONCE. When it carries the resolved-root
+    # prefix (the guard's is_relative_to proved containment for the hinted
+    # path), the relative parts are a pure string slice -- no pathlib
+    # relative_to, which re-parses both paths and re-checks containment per
+    # record. A non-prefix resolved spelling keeps relative_to so an
+    # out-of-root resolve still raises ValueError exactly like HEAD.
+    if resolved_str.startswith(prefix):
+        rel_parts = tuple(resolved_str[len(prefix):].replace("\\", "/").split("/"))
+    else:
+        rel_parts = resolved_file.relative_to(resolved_root).parts
+    # CR7 (round 5): the ROOT ITSELF keys as "." exactly like HEAD's
+    # str(Path.relative_to(...)) -- an empty relative-parts tuple must never
+    # join to "" (analyze_file(root, root)["file"] regressed "." -> "").
+    key = "/".join(rel_parts) if rel_parts else "."
+    if canon is not None:
+        canon[(root_norm, norm)] = key
+        canon[(root_norm, os.path.normcase(resolved_str))] = key
+        # CR6: learn ONLY missing components. Known components cost one dict
+        # hit each; from the first UNKNOWN component the rest of the chain is
+        # inserted. Steady state: one hit per known directory + one insert
+        # for the new leaf. CR8: the chain tuple is root-seeded.
+        if dirs is not None:
+            walk: tuple = (root_norm,)
+            known = True
+            for part in rel_parts:
+                lowered = str(part).lower()
+                if known:
+                    if (walk, lowered) in dirs:
+                        walk = walk + (os.path.normcase(lowered),)
+                        continue
+                    known = False
+                if len(dirs) >= _REL_PATH_DIR_CACHE_MAX:
+                    dirs.clear()
+                dirs[(walk, lowered)] = str(part)
+                walk = walk + (os.path.normcase(lowered),)
+    return key
 
 
 # B025: `_skip_reason` is the hot path of BOTH the indexer and `search_code`, and
@@ -896,7 +1032,446 @@ def _depth_below_root(file_path: Path, project_root: str | Path | None) -> int |
         return None
 
 
-def _skip_reason(file_path: Path, project_root: str | Path | None = None) -> str | None:
+# TOOLA F-C10 LOOP FIX stage 1 (2026-11-30): publish-scoped ignore-overlay pin.
+# The fast-path prior-record gate used to re-stat .orchestrator_ignore +
+# .gitignore for EVERY record (~0.5-0.6 s/pass on 50. MUSE, where neither file
+# exists). search_snapshots.publish_snapshot loads the overlay ONCE per publish
+# and pins it here for the gate loop; _should_scan_file then asks _skip_reason
+# with the pinned pair. Thread-local so concurrent publishers never share a
+# pin; the publisher clears it in a finally, and the capture loops never read
+# it (they keep the fresh per-file gate).
+# Round 2 (audit F1/F2): the same pin carries (a) a per-publish canonical-
+# spelling memo (_publish_ignore_pin.canon) that _rel_path consults, and (b)
+# the guard's already-resolved path for the record being gated
+# (_publish_ignore_pin.resolved_hint), so the include_file membership check
+# reuses the ONE resolve the containment guard already paid instead of
+# resolving the file again. Both live ONLY for the prior-record gate loop.
+_publish_ignore_pin = threading.local()
+
+
+def pin_publish_ignore_overlay(project_root, overlay) -> None:
+    """Publisher seam: pin (skips, unskips) for this thread's gate loop.
+
+    Round 2 (audit F1/F2): also opens the publish-scoped canonical-spelling
+    memo (_publish_ignore_pin.canon) and the directory-case memo
+    (_publish_ignore_pin.dirs) that _rel_path consults to canonicalize keys
+    WITHOUT a per-file resolve. Cleared together with the overlay pin.
+    """
+    pins = getattr(_publish_ignore_pin, "pins", None)
+    if pins is None:
+        pins = {}
+        _publish_ignore_pin.pins = pins
+    pins[str(project_root)] = overlay
+    _publish_ignore_pin.canon = {}
+    _publish_ignore_pin.dirs = {}
+    _publish_ignore_pin.resolved_hint = None
+
+
+def clear_publish_ignore_overlay() -> None:
+    """Publisher seam: drop every pin for this thread (finally block)."""
+    _publish_ignore_pin.pins = {}
+    _publish_ignore_pin.canon = None
+    _publish_ignore_pin.dirs = None
+    _publish_ignore_pin.resolved_hint = None
+    _publish_ignore_pin.proven_parents = None
+    _publish_ignore_pin.lfc10_seeded = None
+    _publish_ignore_pin.lfc10_parent_proof = None
+
+
+def set_publish_resolved_hint(original, resolved) -> None:
+    """Publisher seam (round 2, audit F2): hand the guard's resolved path for
+    THIS record to the membership check. The gate still asks include_file with
+    the ORIGINAL spelling (HEAD argument semantics); only _rel_path's canonical
+    key computation reuses the resolve. Cleared by the publisher per record.
+    """
+    _publish_ignore_pin.resolved_hint = (str(original), resolved)
+
+
+def clear_publish_resolved_hint() -> None:
+    _publish_ignore_pin.resolved_hint = None
+
+
+def prove_publish_parent_dirs(project_root, rel_paths) -> None:
+    """Publisher seam (stage 2 round 2, 2026-12-01): NO-OP kept for call-shape
+    compatibility with the round 1 publisher and the auditor's TOCTOU hook.
+
+    Round 1 proved parent dirs ONCE at publish start and the reuse branch
+    trusted that proof. The blind audit (S2B-01/02) showed the proof is stale
+    by gate time: a parent swapped for an escaping junction AFTER the proof
+    (or between prove and gate) let an out-of-root leaf ride the reuse when
+    its (mtime_ns, size) matched. Round 2 moves the ENTIRE safety decision
+    into the gate itself (verify_reuse_record: fresh per-component
+    FindFirstFileExW at gate time), so no publish-start proof is consulted.
+    """
+    return None
+
+
+# TOOLA F-C10 LOOP FIX stage 2 round 2 (2026-12-01, audit S2B-01/02/03):
+# gate-time reuse verification. ONE fresh FindFirstFileExW per path component
+# (O(depth) find-first calls per record; NO resolve, NO cached proof):
+#   * every parent must be a real directory (FILE_ATTRIBUTE_DIRECTORY, no
+#     FILE_ATTRIBUTE_REPARSE_POINT) whose ON-DISK name matches the manifest
+#     component EXACTLY (case-sensitive) -- a junction/symlink parent swap at
+#     ANY time before this record's gate is refused here, at gate time;
+#   * the leaf must be non-reparse with an exact-case on-disk name match (a
+#     case-only rename makes the manifest spelling stale -> full gate), and
+#     its FRESH (size, mtime_ns) must equal the prior record's stored stat.
+# FindFirstFileExW does not follow the FINAL component's reparse point, and
+# every intermediate component was just proven non-reparse, so the leaf data
+# describes the in-root file itself -- never a junction target. Measured on
+# work50lf: FFX (size, mtime) equals os.lstat for 5913/5913 records; ~123 us
+# per record (depth mean 3.48) vs ~46 us for the round-1 leaf-only lstat.
+# Non-Windows or any setup failure -> helper unavailable -> every record
+# takes the full stage 1 gate (fail closed, never fail open).
+class _LFC10_FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32),
+                ("dwHighDateTime", ctypes.c_uint32)]
+
+
+class _LFC10_FIND_DATA(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", ctypes.c_uint32),
+        ("ftCreationTime", _LFC10_FILETIME),
+        ("ftLastAccessTime", _LFC10_FILETIME),
+        ("ftLastWriteTime", _LFC10_FILETIME),
+        ("nFileSizeHigh", ctypes.c_uint32),
+        ("nFileSizeLow", ctypes.c_uint32),
+        ("dwReserved0", ctypes.c_uint32),
+        ("dwReserved1", ctypes.c_uint32),
+        ("cFileName", ctypes.c_wchar * 260),
+        ("cAlternateFileName", ctypes.c_wchar * 14),
+    ]
+
+
+_LFC10_FILETIME_EPOCH_DIFF = 116444736000000000  # 1601->1970, 100ns units
+_LFC10_ATTR_REPARSE = 0x400
+_LFC10_ATTR_DIRECTORY = 0x10
+_LFC10_INVALID_HANDLE = ctypes.c_void_p(-1).value
+
+
+def _lfc10_make_find_first():
+    if os.name != "nt":
+        return None, None, None
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ffx = k32.FindFirstFileExW
+        ffx.argtypes = [ctypes.c_wchar_p, ctypes.c_int,
+                        ctypes.POINTER(_LFC10_FIND_DATA), ctypes.c_int,
+                        ctypes.c_void_p, ctypes.c_uint32]
+        ffx.restype = ctypes.c_void_p
+        fc = k32.FindClose
+        fc.argtypes = [ctypes.c_void_p]
+        fc.restype = ctypes.c_int
+        gfa = k32.GetFileAttributesW
+        gfa.argtypes = [ctypes.c_wchar_p]
+        gfa.restype = ctypes.c_uint32
+        return ffx, fc, gfa
+    except (OSError, AttributeError):
+        return None, None, None
+
+
+_LFC10_FFX, _LFC10_FC, _LFC10_GFA = _lfc10_make_find_first()
+# Round 5 (audit S2R4B-01): the WIN32_FIND_DATA output buffer is PER-CALL (a local
+# _LFC10_FIND_DATA() inside verify_reuse_record / reprove_reuse_parent_cases), NEVER
+# this module global. A shared global let a concurrent publish on another thread
+# overwrite the leaf attributes between FindClose and the attribute read (symlink
+# 1056 -> regular 32), keeping an escaped record. _LFC10_DATA / _LFC10_DATA_REF are
+# retained ONLY as a zeroed introspection anchor for test harnesses; no production
+# FindFirstFileExW call writes into them.
+_LFC10_DATA = _LFC10_FIND_DATA()
+_LFC10_DATA_REF = ctypes.byref(_LFC10_DATA)
+_LFC10_INVALID_ATTR = 0xFFFFFFFF
+
+
+def verify_reuse_record(root_str: str, rel: str, prior_mtime_ns, prior_size) -> bool:
+    """True ONLY when the record is provably unchanged AND safe AT THIS MOMENT.
+
+    Two layers of FRESH evidence per record (audit S2R2C-01):
+      * a per-pass parent CASE+DIRECTORY proof via FindFirstFileExW, memoized
+        per DISTINCT parent path and RESET at the start of every gate pass
+        (reset_reuse_parent_proof). FFX returns the actual on-disk name, so a
+        case-only parent rename between publishes fails the fresh pass's proof.
+      * a PER-RECORD, NON-MEMOIZED reparse+directory recheck of EVERY parent via
+        GetFileAttributesW, taken at this record's decision time. This is what
+        closes the same-pass sibling window: a parent swapped for an escaping
+        junction by an earlier record's callback is reparse NOW, so this record
+        fails even though the pass's case proof memo still says True. GFA does
+        not follow the final component's reparse point.
+      * the LEAF via FindFirstFileExW: exact-case on-disk name, non-reparse,
+        non-directory, FRESH (size, mtime_ns) equal to the prior record.
+    Any mismatch, missing stat field, unavailable helper, or OS error answers
+    False -> the caller runs the full stage 1 gate (fail closed, never raises
+    from the helper). The capture loops never call this.
+    """
+    if _LFC10_FFX is None or _LFC10_GFA is None:
+        return False
+    if not isinstance(prior_mtime_ns, int) or not isinstance(prior_size, int):
+        return False
+    parts = rel.split("/")
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return False
+    ffx = _LFC10_FFX
+    fc = _LFC10_FC
+    gfa = _LFC10_GFA
+    data = _LFC10_FIND_DATA()
+    ref = ctypes.byref(data)
+    invalid = _LFC10_INVALID_HANDLE
+    proof = getattr(_publish_ignore_pin, "lfc10_parent_proof", None)
+    if proof is None:
+        proof = {}
+        _publish_ignore_pin.lfc10_parent_proof = proof
+    try:
+        cur = root_str
+        for comp in parts[:-1]:
+            cur = cur + os.sep + comp
+            if proof.get(cur) is not True:
+                handle = ffx(cur, 1, ref, 0, None, 0)
+                if handle == invalid or handle is None:
+                    return False
+                fc(handle)
+                if (data.cFileName != comp
+                        or (data.dwFileAttributes
+                            & (_LFC10_ATTR_REPARSE | _LFC10_ATTR_DIRECTORY))
+                        != _LFC10_ATTR_DIRECTORY):
+                    return False
+                proof[cur] = True
+            # Per-record fresh reparse+directory recheck (no memo): catches a
+            # same-pass parent junction/symlink swap at this record's decision.
+            attr = gfa(cur)
+            if (attr == _LFC10_INVALID_ATTR
+                    or (attr & (_LFC10_ATTR_REPARSE | _LFC10_ATTR_DIRECTORY))
+                    != _LFC10_ATTR_DIRECTORY):
+                return False
+        cur = cur + os.sep + parts[-1]
+        handle = ffx(cur, 1, ref, 0, None, 0)
+        if handle == invalid or handle is None:
+            return False
+        fc(handle)
+        if (data.cFileName != parts[-1]
+                or (data.dwFileAttributes
+                    & (_LFC10_ATTR_REPARSE | _LFC10_ATTR_DIRECTORY)) != 0):
+            return False
+        size = (data.nFileSizeHigh << 32) | data.nFileSizeLow
+        ft = data.ftLastWriteTime
+        raw = (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+        mtime_ns = (raw - _LFC10_FILETIME_EPOCH_DIFF) * 100
+        return size == prior_size and mtime_ns == prior_mtime_ns
+    except OSError:
+        return False
+
+
+def reset_reuse_parent_proof() -> None:
+    """Publisher seam (stage 2 round 3): drop the per-pass parent CASE proof memo
+    at the START of each fast gate loop, so every publish re-proves parent case
+    with fresh FindFirstFileExW calls (a between-publish case-only parent rename
+    is caught). The per-record reparse recheck inside verify_reuse_record is NOT
+    memoized and runs for every record regardless of this memo."""
+    _publish_ignore_pin.lfc10_parent_proof = {}
+
+
+def reprove_reuse_parent_cases() -> set:
+    """Publisher seam (stage 2 round 4, audit S2R3B-01): END-OF-PASS re-proof of
+    every DISTINCT parent the gate pass memoized. One fresh FindFirstFileExW per
+    memoized parent path; returns the set of parent paths whose on-disk CASE (or
+    directory/non-reparse status) no longer matches the spelling the pass proved.
+    A same-pass parent case-only rename by an earlier record's include_file
+    callback keeps the leaf stat and the GFA reparse attr (16), so the per-record
+    GFA recheck cannot see it; this sweep re-proves the case AFTER all callbacks
+    have run and the publisher re-gates every reused record under a changed
+    parent. O(distinct parents) FFX calls (~662 on work50lf, ~35 ms), NOT
+    O(records). Empty set when nothing changed (the steady state)."""
+    proof = getattr(_publish_ignore_pin, "lfc10_parent_proof", None)
+    if not proof or _LFC10_FFX is None:
+        return set()
+    ffx = _LFC10_FFX
+    fc = _LFC10_FC
+    data = _LFC10_FIND_DATA()
+    ref = ctypes.byref(data)
+    invalid = _LFC10_INVALID_HANDLE
+    changed = set()
+    for parent in proof:
+        comp = parent.rsplit(os.sep, 1)[-1]
+        try:
+            handle = ffx(parent, 1, ref, 0, None, 0)
+            if handle == invalid or handle is None:
+                changed.add(parent)
+                continue
+            fc(handle)
+            if (data.cFileName != comp
+                    or (data.dwFileAttributes
+                        & (_LFC10_ATTR_REPARSE | _LFC10_ATTR_DIRECTORY))
+                    != _LFC10_ATTR_DIRECTORY):
+                changed.add(parent)
+        except OSError:
+            changed.add(parent)
+    return changed
+
+def seed_publish_canon_for_proven(project_root, records) -> None:
+    """Publisher seam (stage 2 round 2): pre-populate the per-publish canonical
+    memo from the prior manifest keys -- a MEMBERSHIP-lookup optimization ONLY
+    (spares _rel_path a per-record resolve). It is NOT a safety proof: reuse
+    SAFETY is decided per record at gate time by verify_reuse_record (fresh
+    exact-case non-reparse chain + fresh stat). A record whose disk state
+    changed after this seed (parent junction swap, case-only rename) FAILS
+    that verification and takes the full stage 1 gate; the publisher then
+    calls unseed_publish_canon_for_record for it, so the membership check
+    re-derives the canonical key from a REAL resolve (a stale seeded entry
+    can never keep or mis-drop a changed record). Entries here have the same
+    shape as stage 1 learned entries (plain str); _rel_path is UNCHANGED.
+    Dies with the pin; capture loops never depend on it.
+    """
+    dirs = getattr(_publish_ignore_pin, "dirs", None)
+    canon = getattr(_publish_ignore_pin, "canon", None)
+    if dirs is None or canon is None:
+        return
+    resolved_root = _REL_PATH_ROOT_CACHE.get(str(project_root))
+    if resolved_root is None:
+        resolved_root = Path(project_root).resolve()
+        if len(_REL_PATH_ROOT_CACHE) >= _REL_PATH_ROOT_CACHE_MAX:
+            _REL_PATH_ROOT_CACHE.clear()
+        _REL_PATH_ROOT_CACHE[str(project_root)] = resolved_root
+    root_norm = os.path.normcase(str(resolved_root))
+    root_str = str(resolved_root)
+    prefix = root_str if root_str.endswith(("\\", "/")) else root_str + os.sep
+    seeded = getattr(_publish_ignore_pin, "lfc10_seeded", None)
+    if seeded is None:
+        seeded = {}
+        _publish_ignore_pin.lfc10_seeded = seeded
+    for rec in records:
+        rel = rec.get("path") if isinstance(rec, dict) else None
+        if not isinstance(rel, str) or not rel:
+            continue
+        parts = rel.replace("\\", "/").split("/")
+        if not parts or ".." in parts or any(p in ("", ".") for p in parts):
+            continue
+        _learn_parts(dirs, parts, root_norm)
+        spelling = prefix + rel.replace("/", os.sep)
+        key = (root_norm, os.path.normcase(spelling))
+        canon[key] = rel
+        seeded[key] = tuple(parts)
+
+
+def unseed_publish_canon_for_record(project_root, rel) -> None:
+    """Publisher seam (stage 2 round 2, audit S2B-03): drop the SEEDED canon
+    entry and its learned component chain for a record that FAILED gate-time
+    verification, so the full stage 1 gate's membership check re-derives the
+    canonical key from a real resolve (a case-only rename must obey the FRESH
+    canonical omission, not the stale manifest spelling). Only entries this
+    publish seeded are removed; entries learned from real resolves stay.
+    """
+    canon = getattr(_publish_ignore_pin, "canon", None)
+    dirs = getattr(_publish_ignore_pin, "dirs", None)
+    seeded = getattr(_publish_ignore_pin, "lfc10_seeded", None)
+    if canon is None or seeded is None:
+        return
+    resolved_root = _REL_PATH_ROOT_CACHE.get(str(project_root))
+    if resolved_root is None:
+        return
+    root_norm = os.path.normcase(str(resolved_root))
+    root_str = str(resolved_root)
+    prefix = root_str if root_str.endswith(("\\", "/")) else root_str + os.sep
+    parts = rel.replace("\\", "/").split("/")
+    spelling = prefix + rel.replace("/", os.sep)
+    key = (root_norm, os.path.normcase(spelling))
+    if seeded.pop(key, None) is None:
+        return
+    canon.pop(key, None)
+    if dirs is not None:
+        walk: tuple = (root_norm,)
+        for part in parts:
+            lowered = str(part).lower()
+            dirs.pop((walk, lowered), None)
+            walk = walk + (os.path.normcase(lowered),)
+
+
+def _pinned_resolved_for(file_str: str):
+    """Return the guard-resolved Path for this exact spelling, or None."""
+    hint = getattr(_publish_ignore_pin, "resolved_hint", None)
+    if hint is not None and hint[0] == file_str:
+        return hint[1]
+    return None
+
+
+# Round 2 (audit F1) / round 3 (audit CR5): per-publish NAME-CASE memo backing
+# the conservative lexical slice in _rel_path. Keyed (normcase(parent),
+# name-lower) -> the on-disk spelling of that component -- DIRECTORIES and the
+# FINAL FILENAME alike, learned ONLY from a resolve() (the guard's hint resolve
+# or the fallback resolve), never a case-insensitive filesystem-exists guess,
+# which would confirm ANY case variant as canonical. An unlearned or
+# case-mismatched component makes the slice bail to resolve, so a case-variant
+# spelling can never produce a non-canonical key (CR5: the round-2 slice kept
+# parts[-1] verbatim, so src/B.PY survived after src/a.py taught the directory;
+# the final component is NOT case-exact by construction for changed_paths /
+# analyze_file / update_file_cache spellings outside the manifest). Bounded per
+# publish; dies with the pin (a rename mid-publish costs one stale entry until
+# the next publish, same accepted shape as the overlay pin).
+_REL_PATH_DIR_CACHE_MAX = 8192
+
+
+def _dir_case_learn(root_key: str, resolved_file: Path, resolved_root: Path) -> None:
+    """Learn the on-disk case of EVERY component (dirs + final filename)
+    from a resolve result. CR5: the leaf is learned too, so the slice can
+    only fire for a leaf whose exact case a real resolve already proved.
+
+    CR6 (round 4): the hot path no longer calls this wrapper -- _rel_path
+    learns inline from its ALREADY-SPLIT parts (one relative_to total, no
+    full-chain re-walk). This Path-based entry stays for any other caller.
+    CR8 (round 5): the memo is ROOT-SEEDED -- proofs learned under one
+    resolved root never verify a chain under another root.
+    """
+    dirs = getattr(_publish_ignore_pin, "dirs", None)
+    if dirs is None:
+        return
+    try:
+        rel_parts = resolved_file.relative_to(resolved_root).parts
+    except ValueError:
+        return
+    _learn_parts(dirs, rel_parts, os.path.normcase(str(resolved_root)))
+
+
+def _learn_parts(dirs: dict, rel_parts, root_norm: str) -> None:
+    """CR6: learn ONLY components missing from the memo. The memo key is
+    (normcase-parent-tuple, name-lower); the parent tuple is carried along,
+    so a fully-known directory chain costs one dict hit per component and
+    zero prefix-string rebuilding; on the 5913-record steady state only the
+    new leaf is inserted. No relative_to here -- the caller hands over
+    already-split parts.
+    CR8 (round 5): the parent tuple is SEEDED with normcase(resolved_root),
+    so a proof learned under root A can never verify a chain under root B
+    (the auditor's two-root junction case). One extra tuple element, same
+    one-dict-hit-per-component steady state."""
+    prefix_parts: tuple = (root_norm,)
+    for part in rel_parts:
+        lowered = str(part).lower()
+        k = (prefix_parts, lowered)
+        if k not in dirs:
+            if len(dirs) >= _REL_PATH_DIR_CACHE_MAX:
+                dirs.clear()
+            dirs[k] = str(part)
+        prefix_parts = prefix_parts + (os.path.normcase(lowered),)
+
+
+def _ignored_name_with_overlay(parts, extra_skips, unskips) -> "str | None":
+    # The FILE-gate precedence of skip_rules.ignored_directory_name, applied to
+    # an ALREADY-LOADED overlay pair instead of re-loading it per call. Kept
+    # byte-for-byte equivalent to that function's loop (B027c): .council can
+    # never be hidden, `!name` wins over any skip, then the project-declared
+    # skip, then the global set. Pinned by the overlay agreement sweep.
+    for part in parts:
+        name = str(part).lower()
+        if name in DOT_DIRS_SEARCHABLE:
+            continue
+        if name_matches_ignore(name, unskips):
+            continue
+        if name_matches_ignore(name, extra_skips):
+            return name
+        if name in SKIP_DIRS or name_matches_ignore(name, SKIP_DIR_GLOBS):
+            return name
+    return None
+
+
+def _skip_reason(file_path: Path, project_root: str | Path | None = None,
+                 _pinned_overlay: "tuple[frozenset[str], frozenset[str]] | None" = None) -> str | None:
     if _is_secret_file(file_path):
         return "secret_like_filename"
     if _is_generated_or_junk(file_path):
@@ -923,7 +1498,16 @@ def _skip_reason(file_path: Path, project_root: str | Path | None = None) -> str
     # B027c: ask the shared gate, not the raw set. `project_root` reached this
     # function before B027c and was never used for the directory decision, so a
     # `!name` un-skip opened the walk and this line closed it again.
-    ignored = ignored_directory_name(file_path.parts, project_root)
+    # TOOLA F-C10 LOOP FIX stage 1: a pinned overlay (publish-scoped, loaded
+    # ONCE by the publisher) skips the per-record .orchestrator_ignore +
+    # .gitignore stats inside ignored_directory_name -> load_project_ignore.
+    # The precedence below is the SAME one ignored_directory_name applies;
+    # without a pin the shared gate is asked exactly as before.
+    if _pinned_overlay is not None and project_root is not None:
+        extra_skips, unskips = _pinned_overlay
+        ignored = _ignored_name_with_overlay(file_path.parts, extra_skips, unskips)
+    else:
+        ignored = ignored_directory_name(file_path.parts, project_root)
     if ignored is not None:
         return f"ignored_directory:{ignored}"
     return None
@@ -1643,6 +2227,14 @@ def update_index_batch(project_root, updates: list) -> dict:
     _write_index_atomic(project_root, index)
     return index
 def _should_scan_file(file_path: Path, project_root: str | Path | None = None) -> bool:
+    # TOOLA F-C10 LOOP FIX stage 1: when a snapshot publish has pinned this
+    # root's ignore overlay for its gate loop, ask _skip_reason with the pinned
+    # (skips, unskips) pair instead of re-statting .orchestrator_ignore +
+    # .gitignore per record. Outside a pinned publish the call is unchanged.
+    pins = getattr(_publish_ignore_pin, "pins", None)
+    pinned = pins.get(str(project_root)) if (pins and project_root is not None) else None
+    if pinned is not None:
+        return _skip_reason(file_path, project_root, _pinned_overlay=pinned) is None
     return _skip_reason(file_path, project_root) is None
 
 

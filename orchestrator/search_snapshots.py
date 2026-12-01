@@ -833,10 +833,21 @@ def _recover_locked(
             pointer = _read_current_pointer(store)
             snapshot_id = pointer["snapshot_id"] if pointer else None
             if pointer:
+                # TOOLA F-C10 (2026-11-30, design review variant (a)): recovery
+                # only needs the manifest to validate the CURRENT pointer. The
+                # old default verify_blobs=True re-read + SHA256 EVERY blob of
+                # CURRENT under STATE.lock on EVERY publish (41 folder: 3812
+                # blobs / 155.6 MB; quiet 0.6-1.25 s, USB load 5-12.2 s = ~95%
+                # of snapshot_prepare). Fresh blobs are verified at write and
+                # at the commit gate (_fresh_blobs re-hash); reused blobs are
+                # verified lazily at serve (SnapshotPin.read_bytes, fails loud).
+                # Manifest/pointer corruption is STILL caught here by the
+                # expected_sha256 check and still triggers pointer recovery.
                 _load_manifest(
                     store,
                     snapshot_id,
                     expected_sha256=pointer["manifest_sha256"],
+                    verify_blobs=False,
                     deadline_at=deadline_at,
                 )
         except SnapshotError as exc:
@@ -1102,28 +1113,154 @@ def publish_snapshot(
                     # removed). No os.walk -> O(changed) instead of O(repo). If the prior
                     # manifest is incompatible with `index`, the validators below raise and
                     # the caller falls back to a full walk, so this can never mis-publish.
+                    # TOOLA F-C10 LOOP FIX stage 1 (2026-11-30): hoist the project-ignore
+                    # overlay OUT of the per-record gate -- load it ONCE per publish and
+                    # pin it for the gate loop (surgical_mapper._should_scan_file reads the
+                    # pin). The old gate re-statted .orchestrator_ignore + .gitignore for
+                    # EVERY prior record (~0.5-0.6 s/pass on 50. MUSE, neither file present).
+                    # The pin is cleared in the finally below; the capture loops keep their
+                    # fresh per-file gate and never read it.
+                    from orchestrator.skip_rules import load_project_ignore as _load_project_ignore
+                    import surgical_mapper as _surgical_mapper
+                    _surgical_mapper.pin_publish_ignore_overlay(root, _load_project_ignore(root))
+                    # TOOLA F-C10 LOOP FIX stage 2 round 2 (2026-12-01): the
+                    # canon seed is a MEMBERSHIP-lookup optimization ONLY (spares
+                    # _rel_path a per-record resolve); it is NOT a safety proof.
+                    # Reuse SAFETY is decided per record at gate time by
+                    # verify_reuse_record (fresh exact-case non-reparse chain +
+                    # fresh stat), so a stale seed can never keep a changed,
+                    # escaped or renamed record -- those fail verification and
+                    # take the full stage 1 resolve+hint gate. The round-1
+                    # publish-start parent proof is a no-op now (kept for call
+                    # compatibility); nothing consults a cached proof.
+                    _surgical_mapper.seed_publish_canon_for_proven(root, _prior_by_path.values())
+                    # Round 3 (audit S2R2C-01): the parent CASE proof memo is reset
+                    # each pass (between-publish case rename caught); the per-record
+                    # reparse recheck inside verify_reuse_record is NOT memoized, so a
+                    # same-pass parent junction swap by an earlier callback is caught
+                    # at this record's decision time.
+                    _surgical_mapper.reset_reuse_parent_proof()
                     _records_by_key: dict[str, dict] = {}
-                    for _r in _prior_by_path.values():
-                        _rkey = _normalize_relative_path(str(_r.get("path") or ""))
-                        # TOOLA-50MUSE migration (2026-11-29): a record the
-                        # caller now EXCLUDES (include_file answers False --
-                        # e.g. the watcher-IPC family) must leave the manifest
-                        # on the next publish, not ride the verbatim reuse
-                        # forever. Only records failing the gate are dropped;
-                        # every still-scannable record keeps the O(changed)
-                        # reuse. The caller-side INDEX sweep
-                        # (_reconcile_external_files / _snapshot_pending_changes)
-                        # removes the matching INDEX entry, so the file-set
-                        # validator sees equal sets without a full walk.
-                        try:
+                    try:
+                        for _r in _prior_by_path.values():
+                            _rkey = _normalize_relative_path(str(_r.get("path") or ""))
+                            # TOOLA-50MUSE migration (2026-11-29): a record the
+                            # caller now EXCLUDES (include_file answers False --
+                            # e.g. the watcher-IPC family) must leave the manifest
+                            # on the next publish, not ride the verbatim reuse
+                            # forever. Only records failing the gate are dropped;
+                            # every still-scannable record keeps the O(changed)
+                            # reuse. The caller-side INDEX sweep
+                            # (_reconcile_external_files / _snapshot_pending_changes)
+                            # removes the matching INDEX entry, so the file-set
+                            # validator sees equal sets without a full walk.
                             _rpath = root / _rkey
-                            _keep = (not _rpath.is_symlink()
-                                     and _rpath.resolve().is_relative_to(root)
-                                     and include_file(_rpath))
-                        except (OSError, ValueError):
-                            _keep = False
-                        if _keep:
-                            _records_by_key[_rkey] = dict(_r)
+                            # TOOLA F-C10 LOOP FIX stage 2 round 2 (2026-12-01,
+                            # audit S2B-01/02/03): the reuse decision is made
+                            # ENTIRELY at gate time by verify_reuse_record --
+                            # ONE fresh FindFirstFileExW per path component
+                            # (O(depth) find-first calls, NO resolve, NO cached
+                            # proof): every parent must be an exact-case
+                            # non-reparse real directory RIGHT NOW, the leaf
+                            # must be exact-case non-reparse, and its FRESH
+                            # (size, mtime_ns) must equal the prior record.
+                            # Round 1 trusted a publish-start parent proof and
+                            # the manifest spelling; the audit showed a parent
+                            # junction swap (before OR after the proof) and a
+                            # case-only rename both rode the reuse. Gate-time
+                            # per-component verification refuses all three:
+                            # a swapped/renamed/changed record answers False
+                            # and takes the full stage 1 gate below, which
+                            # re-resolves and drops/redirects it with HEAD
+                            # semantics. include_file(_rpath) STILL runs on
+                            # every kept record (fresh overlay + membership).
+                            # Non-Windows / helper unavailable -> always False
+                            # -> full gate (fail closed). Capture loops keep
+                            # their fresh gate and never call the verifier.
+                            _stat_unchanged = _surgical_mapper.verify_reuse_record(
+                                str(root), _rkey,
+                                _r.get("mtime_ns"), _r.get("size"))
+                            try:
+                                if _stat_unchanged:
+                                    # TOOLA F-C10 LOOP FIX stage 1 round 2 (2026-11-30,
+                                    # audit F2): the caller gate is asked with the ORIGINAL
+                                    # record path (_rpath), exactly like HEAD -- passing the
+                                    # resolved path changed the parent components the ignore
+                                    # gate sees (an in-root junction alias to an ignored dir
+                                    # was kept by HEAD's full+fast gates but dropped here).
+                                    # Stage 2 keeps that argument semantics on the reuse
+                                    # branch; only the FS guard (resolve / is_symlink /
+                                    # containment) is skipped for a proven-unchanged record.
+                                    _keep = include_file(_rpath)
+                                else:
+                                    # Stage 1 full gate (verbatim semantics): ONE resolve
+                                    # handed to _rel_path's membership check via
+                                    # set_publish_resolved_hint so the canonical key reuses
+                                    # it instead of resolving the file a second time.
+                                    # Containment semantics unchanged: same symlink refusal,
+                                    # same resolved is_relative_to(root) escape check, same
+                                    # OSError/ValueError -> drop.
+                                    # Round 2 (audit S2B-03): this record FAILED gate-time
+                                    # verification -- drop its seeded canon entry FIRST so
+                                    # the membership check re-derives the canonical key from
+                                    # the real resolve below (a case-only rename must obey
+                                    # the FRESH canonical omission, not the stale seed).
+                                    _surgical_mapper.unseed_publish_canon_for_record(root, _rkey)
+                                    _resolved = _rpath.resolve()
+                                    _surgical_mapper.set_publish_resolved_hint(_rpath, _resolved)
+                                    try:
+                                        _keep = (not _rpath.is_symlink()
+                                                 and _resolved.is_relative_to(root)
+                                                 and include_file(_rpath))
+                                    finally:
+                                        _surgical_mapper.clear_publish_resolved_hint()
+                            except (OSError, ValueError):
+                                _keep = False
+                            if _keep:
+                                _records_by_key[_rkey] = dict(_r)
+                        # Round 4 (audit S2R3B-01): a same-pass parent CASE-only
+                        # rename by an earlier record's include_file callback keeps
+                        # the leaf stat AND the GFA reparse attr (16), so neither the
+                        # per-record GFA recheck nor the per-pass case memo sees it
+                        # mid-pass. AFTER every callback has run, re-proof the case
+                        # of every DISTINCT memoized parent (O(distinct parents) FFX,
+                        # ~35 ms on work50lf) and re-gate each reused record under a
+                        # changed parent with the full stage 1 resolve+hint gate, so
+                        # the stale-spelling record obeys the FRESH canonical omission
+                        # (or is dropped) exactly like HEAD. Steady state: empty set,
+                        # zero extra work.
+                        _changed_parents = _surgical_mapper.reprove_reuse_parent_cases()
+                        if _changed_parents:
+                            for _ck in list(_records_by_key):
+                                _cp = str(root)
+                                _hit = False
+                                for _comp in _ck.split("/")[:-1]:
+                                    _cp = _cp + os.sep + _comp
+                                    if _cp in _changed_parents:
+                                        _hit = True
+                                        break
+                                if not _hit:
+                                    continue
+                                _cr = _records_by_key.pop(_ck)
+                                _cpath = root / _ck
+                                _surgical_mapper.unseed_publish_canon_for_record(root, _ck)
+                                try:
+                                    _cres = _cpath.resolve()
+                                    _surgical_mapper.set_publish_resolved_hint(_cpath, _cres)
+                                    try:
+                                        _ckeep = (not _cpath.is_symlink()
+                                                  and _cres.is_relative_to(root)
+                                                  and include_file(_cpath))
+                                    finally:
+                                        _surgical_mapper.clear_publish_resolved_hint()
+                                except (OSError, ValueError):
+                                    _ckeep = False
+                                if _ckeep:
+                                    _records_by_key[_ck] = _cr
+                    finally:
+                        # The pin lives ONLY for the prior-record gate loop. The
+                        # capture loops below keep their fresh per-file gate.
+                        _surgical_mapper.clear_publish_ignore_overlay()
                     for position, (_rel, _kind) in enumerate(changed_paths.items(), 1):
                         if watchdog:
                             watchdog.progress("snapshot_capture", completed=position,
