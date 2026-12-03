@@ -5101,7 +5101,7 @@ def _infer_error_name(tool_name: str, error: str, body: dict | None = None) -> s
     _script_output = any(m in lower for m in _SCRIPT_OUTPUT_MARKERS)
     _uf_line_opens = any(
         line.lstrip().startswith(m)
-        for line in lower.splitlines()
+        for line in split_lines(lower)
         for m in _UNSUPPORTED_FIELD_MARKERS
     )
     if (("unexpected keyword argument" in lower and not _script_output)
