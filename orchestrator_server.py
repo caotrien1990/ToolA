@@ -5088,11 +5088,24 @@ def _infer_error_name(tool_name: str, error: str, body: dict | None = None) -> s
         return "UNSUPPORTED_DRY_RUN"
     # F-A1/F-A31: "unexpected keyword argument" is a Python TypeError signature.
     # Inside script output (traceback / File " frames) it is the SCRIPT's call
-    # that failed, not this tool's schema. ToolA's own unsupported-field messages
-    # match the anchored markers regardless of surrounding context.
+    # that failed, not this tool's schema.
+    # UF-RESIDUAL (ev 3646688, amendment A1 option b): the marker arm fires only
+    # when a marker OPENS a line (leading whitespace stripped). ToolA's own
+    # producers emit whole-line messages (S4 "Unsupported field(s) for '<tool>':
+    # ...", "UNSUPPORTED_MODE: ...", "Unsupported runtime: ...", "Unsupported
+    # shell_mode=..."), so they still match -- including on their own line inside
+    # script output (FA31 pin). Quoted ToolA prose mid-line in test/script output
+    # (the ev 3646688 pytest FAILURES fixture string) no longer opens a line, so
+    # it falls through to TOOL_ERROR. The sibling arm keeps its _script_output
+    # guard unchanged; the marker arm deliberately has none (FA31 pin).
     _script_output = any(m in lower for m in _SCRIPT_OUTPUT_MARKERS)
+    _uf_line_opens = any(
+        line.lstrip().startswith(m)
+        for line in lower.splitlines()
+        for m in _UNSUPPORTED_FIELD_MARKERS
+    )
     if (("unexpected keyword argument" in lower and not _script_output)
-            or any(m in lower for m in _UNSUPPORTED_FIELD_MARKERS)):
+            or _uf_line_opens):
         return "UNSUPPORTED_FIELD"
     if "wrong arguments" in lower or "required positional argument" in lower:
         return "WRONG_ARGUMENTS"

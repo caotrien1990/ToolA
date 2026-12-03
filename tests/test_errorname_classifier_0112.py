@@ -368,3 +368,50 @@ class TestEN01DeleteFileRelativeGuard:
         for name, val in list(globals().items()):
             if name.startswith("_R_") and isinstance(val, str):
                 assert "project_path is required" not in val.lower(), name
+
+# --- UF-RESIDUAL ev 3646688 (claim muse1 02/12 + amendment 03/12) ---
+# Verbatim reason of sessions.db ev 3646688 (qwen4, run_project_test_script,
+# 2026-12-02T01:24:33, 6627 ms), leader read-only extract 03/12:
+# TOOLA_EXP_2911/ufresidual_ev3646688_fixture.json -- 1402 chars,
+# sha256 4b7a6b60737f6d4a88b787e795228dd3d62ce5cae3850b18a295645f699b9bb6.
+# pytest FAILURES output QUOTES the test's own fixture string mid-line; the
+# bare-substring marker arm stamped this assertion failure UNSUPPORTED_FIELD.
+_R_3646688 = "...F.................................                               [100%]\n================================== FAILURES ===================================\n_ Fc31SchemaRejectPersistenceTests.test_unsupported_field_reject_persists_error_row _\n\nself = <test_fc31_schema_reject_persist.Fc31SchemaRejectPersistenceTests testMethod=test_unsupported_field_reject_persists_error_row>\n\n    def test_unsupported_field_reject_persists_error_row(self):\n        srv._fc31_persist_schema_reject(\n            \"search_code\",\n            {\"project_path\": str(self.project), \"bogus_param\": 1},\n            \"UNSUPPORTED_FIELD\",\n            \"Unsupported field(s) for search_code: bogus_param\",\n            \"agent-fc31\",\n        )\n        self._drain()\n        self.assertEqual(len(self.committed), 1)\n        args, kwargs = self.committed[0]\n        self.assertEqual(args[1], \"search_code\")\n        self.assertEqual(args[5], \"error\")\n        self.assertEqual(args[3].get(\"error_name\"), \"UNSUPPORTED_FIELD\")\n>       self.assertTrue(args[3].get(\"schema_reject\"))\nE       AssertionError: None is not true\n\ntests\\test_fc31_schema_reject_persist.py:63: AssertionError\n=========================== short test summary info ===========================\nFAILED tests/test_fc31_schema_reject_persist.py::Fc31SchemaRejectPersistenceTests::test_unsupported_field_reject_persists_error_row\n1 failed, 36 passed, 5 subtests passed in 5.47s"
+
+
+class TestUFResidualEv3646688LineAnchoredMarker:
+    """UF-RESIDUAL (amendment A1 option b): a _UNSUPPORTED_FIELD_MARKERS entry
+    fires only when it OPENS a ToolA-authored error line (leading whitespace
+    stripped). The ev 3646688 payload carries NO _SCRIPT_OUTPUT_MARKERS, so
+    extending the sibling `not _script_output` guard alone could not fix it
+    (pinned by test_no_script_output_markers_in_payload below). Genuine
+    producer messages (S4 / UNSUPPORTED_MODE / Unsupported runtime /
+    Unsupported shell_mode) are whole-line texts and keep UNSUPPORTED_FIELD;
+    a ToolA line embedded in script output keeps it too (existing FA31 pin)."""
+
+    def test_fixture_is_verbatim(self):
+        import hashlib
+        assert len(_R_3646688) == 1402
+        assert hashlib.sha256(_R_3646688.encode("utf-8")).hexdigest() == (
+            "4b7a6b60737f6d4a88b787e795228dd3d62ce5cae3850b18a295645f699b9bb6")
+
+    def test_no_script_output_markers_in_payload(self):
+        low = _R_3646688.lower()
+        assert not any(m in low for m in srv._SCRIPT_OUTPUT_MARKERS)
+
+    def test_mislabel_now_tool_error(self):
+        assert _infer("run_project_test_script", _R_3646688) == "TOOL_ERROR"
+
+    def test_genuine_s4_search_code_still_unsupported_field(self):
+        assert _infer("search_code",
+                      "Unsupported field(s) for search_code: bogus_param") == (
+                          "UNSUPPORTED_FIELD")
+
+    def test_quoted_fixture_line_alone_is_tool_error(self):
+        line = '            "Unsupported field(s) for search_code: bogus_param",'
+        assert _infer("run_project_test_script", line) == "TOOL_ERROR"
+
+    def test_toola_line_inside_script_output_still_fires(self):
+        err = ('Traceback (most recent call last):\n  File "x.py", line 1\n'
+               + _UF_S4)
+        assert _infer("run_project_test_script", err) == "UNSUPPORTED_FIELD"
