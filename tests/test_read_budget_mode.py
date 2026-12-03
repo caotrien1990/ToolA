@@ -336,6 +336,12 @@ def test_sot_case_code_tools_at_cap():
     # phase-map line to code_tools.py (+1 -> 24,133). Lines 1-905 untouched;
     # shown/estimated_tokens re-measured identical. Forced by this round's own
     # code_tools.py edit, not an unrelated pin change.
+    # Re-pinned 2026-12-03 (htmllow round, commit 1600e84): the HTML FP + 9 LOW
+    # batch grew code_tools.py 24,133 -> 24,177 (net +44: 46 insertions, 2
+    # deletions -- F-A40 disclosure, F-B2 timeout_cause x2, F-A41 timeout sync).
+    # Lines 1-905 untouched (all htmllow hunks are past line 5000), so shown
+    # 1-905 and estimated_tokens 11,987 unchanged; only total_lines moved.
+    # Forced by CI test-suite-ci #38 shard 4/4 (assert 24177 == 24133).
     root = Path(__file__).resolve().parents[1]
     assert (root / "code_tools.py").exists()
     raw = asyncio.run(code_tools.read_file_range(
@@ -343,7 +349,7 @@ def test_sot_case_code_tools_at_cap():
         start_line=1, end_line=3000, max_lines=3000, token_budget=100_000))
     body = json.loads(raw)
     assert body["ok"] is True
-    assert body["total_lines"] == 24_133
+    assert body["total_lines"] == 24_177
     assert body["selection"]["start_line"] == 1
     assert body["selection"]["end_line"] == 3000
     assert body["budget_mode"] is True
