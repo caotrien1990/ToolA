@@ -1692,6 +1692,75 @@ class TestCodeToolsCache(unittest.TestCase):
 
         self.assertFalse(result.get('ok'), msg=result)
         self.assertEqual(result.get('error_name'), 'BINARY_FILE_UNSUPPORTED')
+    def test_fc21_binary_guard_message_names_disk_cause(self):
+        # F-C21: the guard checks bytes of the file ALREADY ON DISK; the
+        # message must say so, not read as if the new content were binary.
+        # Guard behavior itself is unchanged (same error_name, refusal).
+        blob = self.project_path / 'guard.bin'
+        blob.write_bytes(b'\x89PNG\r\n\x1a\n\x00\x00')
+        wf = json.loads(asyncio.run(code_tools.write_fix(
+            'guard.bin', 1, 1, 'plain text', project_path=str(self.project_path),
+        )))
+        self.assertFalse(wf.get('ok'), msg=wf)
+        self.assertEqual(wf.get('error_name'), 'BINARY_FILE_UNSUPPORTED')
+        self.assertIn('Binary file on disk unsupported by write_fix', wf.get('error', ''))
+        self.assertIn('the existing file is binary', wf.get('error', ''))
+        wnf = json.loads(asyncio.run(code_tools.write_new_file(
+            'guard.bin', project_path=str(self.project_path),
+            new_content='plain text', overwrite=True,
+        )))
+        self.assertFalse(wnf.get('ok'), msg=wnf)
+        self.assertEqual(wnf.get('error_name'), 'BINARY_FILE_UNSUPPORTED')
+        self.assertIn('Binary file on disk unsupported by write_new_file', wnf.get('error', ''))
+        self.assertEqual(blob.read_bytes(), b'\x89PNG\r\n\x1a\n\x00\x00')
+
+    def test_fc21_new_binary_content_message_still_names_content(self):
+        # Positive control: NUL in the SUBMITTED content is a different
+        # site (_decode_text_payload) and keeps its content-cause message.
+        res = json.loads(asyncio.run(code_tools.write_new_file(
+            'nul_content.txt', project_path=str(self.project_path),
+            new_content='abc\x00def',
+        )))
+        self.assertFalse(res.get('ok'), msg=res)
+        self.assertEqual(res.get('error_name'), 'BINARY_FILE_UNSUPPORTED')
+        self.assertIn('Binary content unsupported by text write tool', res.get('error', ''))
+        self.assertFalse((self.project_path / 'nul_content.txt').exists())
+    def test_fc21b_validate_encoding_binary_message_names_disk_cause(self):
+        blob = self.project_path / 'vblob.bin'
+        blob.write_bytes(b'\x89PNG\r\n\x1a\n\x00\x00')
+        res = json.loads(asyncio.run(code_tools.validate_encoding(
+            'vblob.bin', project_path=str(self.project_path),
+        )))
+        self.assertFalse(res.get('ok'), msg=res)
+        self.assertEqual(res.get('error_name'), 'BINARY_FILE_UNSUPPORTED')
+        self.assertIn('Binary file on disk unsupported by validate_encoding', res.get('error', ''))
+        good = json.loads(asyncio.run(code_tools.validate_encoding(
+            'sample.py', project_path=str(self.project_path),
+        )))
+        self.assertTrue(good.get('ok'), msg=good)
+    def test_fa2_reversed_range_has_error_name_and_next_action(self):
+        # F-A2: reversed range used to return bare {error} -> dispatch stamped
+        # TOOL_ERROR. Now named RANGE_OUT_OF_BOUNDS (same as draft.py) with a
+        # concrete ca_next_action; the refusal itself is unchanged.
+        asyncio.run(code_tools.generate_project_map(str(self.project_path)))
+        before = self.sample_file.read_text(encoding='utf-8')
+        result = json.loads(asyncio.run(code_tools.write_fix(
+            'sample.py', 3, 1, 'x', project_path=str(self.project_path),
+        )))
+        self.assertFalse(result.get('ok', True), msg=result)
+        self.assertEqual(result.get('error_name'), 'RANGE_OUT_OF_BOUNDS')
+        self.assertIn('must be >= start_line', result.get('error', ''))
+        self.assertIn('ca_next_action', result)
+        self.assertEqual(self.sample_file.read_text(encoding='utf-8'), before)
+
+    def test_fa2_valid_range_still_writes(self):
+        asyncio.run(code_tools.generate_project_map(str(self.project_path)))
+        result = json.loads(asyncio.run(code_tools.write_fix(
+            'sample.py', 1, 1, '# new header', project_path=str(self.project_path),
+        )))
+        self.assertTrue(result.get('ok'), msg=result)
+        self.assertIn('# new header',
+                      self.sample_file.read_text(encoding='utf-8'))
 
     def test_pre_write_syntax_gate_write_fix_rejects_broken_python_without_backup(self):
         asyncio.run(code_tools.generate_project_map(str(self.project_path)))
@@ -2030,6 +2099,223 @@ class TestCodeToolsCache(unittest.TestCase):
         self.assertIn('skip_pre_write_check=true', joined)
         self.assertIn('skip_bad.json', joined)
         self.assertIn('write_new_file', joined)
+    def test_pre_write_html_fp_js_string_script_no_false_mismatch(self):
+        content = (
+            r'<html><head><script>var s = "<script><\/script>";</script></head>'
+            '<body></body></html>'
+        )
+        result = json.loads(asyncio.run(code_tools.write_new_file(
+            'fp_js_string.html',
+            project_path=str(self.project_path),
+            new_content=content,
+        )))
+        self.assertTrue(result.get('ok'), msg=result)
+
+    def test_pre_write_html_real_missing_close_still_rejected(self):
+        result = json.loads(asyncio.run(code_tools.write_new_file(
+            'real_missing_close.html',
+            project_path=str(self.project_path),
+            new_content='<html><script>var x = 1;</html>',
+        )))
+        self.assertFalse(result.get('ok'), msg=result)
+        self.assertEqual(result.get('error_name'), 'HTML_TAG_MISMATCH_PRE_WRITE')
+        self.assertIn('1 <script> vs 0 </script>', result.get('detail', ''))
+        self.assertFalse((self.project_path / 'real_missing_close.html').exists())
+
+    def test_pre_write_html_string_tag_is_cdata_not_real(self):
+        # CR-H r4: a <script></script> pair INSIDE a JS string is CDATA data,
+        # not a real tag, so html.parser counts script 2/2 (balanced) and the
+        # PRE-WRITE stage accepts. HEAD/r1-r3 regex counted the string tags and
+        # refused (3-vs-2) — a false positive on parser-balanced input. Probe
+        # _pre_write_syntax_check directly (the post-write JS validator is a
+        # separate stage). A real unclosed script outside any string refuses.
+        from orchestrator.tools.write import core as _write_core
+        content = (
+            '<html><head><script>var a = 1;</script></head>'
+            "<body><script>var b = '<script></script>';</body></html>"
+        )
+        result = asyncio.run(_write_core._pre_write_syntax_check(
+            self.project_path / 'string_cdata.html', content))
+        self.assertTrue(result.get('ok'), msg=result)
+        bad = '<html><script>var a = 1;</script><script>var b = 2;</html>'
+        bad_result = asyncio.run(_write_core._pre_write_syntax_check(
+            self.project_path / 'real_extra_unclosed.html', bad))
+        self.assertFalse(bad_result.get('ok'), msg=bad_result)
+        self.assertEqual(bad_result.get('error_name'), 'HTML_TAG_MISMATCH_PRE_WRITE')
+        self.assertIn('2 <script> vs 1 </script>', bad_result.get('detail', ''))
+
+    def test_pre_write_html_string_with_escaped_quote_stripped(self):
+        # Escaped single quote inside a JS single-quoted literal: the
+        # escape-aware strip keeps the literal boundaries. Balanced case
+        # passes; an unclosed real <script> beside it is still refused.
+        content = (
+            "<html><script>var s = 'it\\'s <style></style>';</script>"
+            '<style>.a{color:red}</style></html>'
+        )
+        result = json.loads(asyncio.run(code_tools.write_new_file(
+            'escaped_quote.html',
+            project_path=str(self.project_path),
+            new_content=content,
+        )))
+        self.assertTrue(result.get('ok'), msg=result)
+        bad = "<html><script>var t = 'a\\'b <style>';</html>"
+        bad_result = json.loads(asyncio.run(code_tools.write_new_file(
+            'escaped_quote_mismatch.html',
+            project_path=str(self.project_path),
+            new_content=bad,
+        )))
+        self.assertFalse(bad_result.get('ok'), msg=bad_result)
+        self.assertEqual(bad_result.get('error_name'), 'HTML_TAG_MISMATCH_PRE_WRITE')
+        self.assertIn('1 <script> vs 0 </script>', bad_result.get('detail', ''))
+
+    def test_pre_write_html_single_quoted_string_stripped(self):
+        content = (
+            "<html><script>var s = '<style></style>';</script>"
+            '<style>.a{color:red}</style></html>'
+        )
+        result = json.loads(asyncio.run(code_tools.write_new_file(
+            'single_quote.html',
+            project_path=str(self.project_path),
+            new_content=content,
+        )))
+        self.assertTrue(result.get('ok'), msg=result)
+
+    def test_pre_write_html_comment_strip_still_active(self):
+        content = '<html><!-- <script> --><script>var x = 1;</script></html>'
+        result = json.loads(asyncio.run(code_tools.write_new_file(
+            'comment_strip.html',
+            project_path=str(self.project_path),
+            new_content=content,
+        )))
+        self.assertTrue(result.get('ok'), msg=result)
+
+    def test_pre_write_html_backtick_template_literal_parser_balanced(self):
+        # CR-H r4: html.parser CDATA mode treats the escaped close <\/script>
+        # inside a template literal as data (not a real close), so the script
+        # is balanced and ACCEPTED. The r1-r3 regex counter refused this (2-vs-1)
+        # because it could not see CDATA context; that was a false positive on
+        # parser-balanced input. A REAL unclosed script still refuses.
+        esc = "<script><\\/script>"
+        good = "<html><script>var s = `" + esc + "`;</script></html>"
+        ok_result = json.loads(asyncio.run(code_tools.write_new_file(
+            'backtick_escaped.html',
+            project_path=str(self.project_path),
+            new_content=good,
+        )))
+        self.assertTrue(ok_result.get('ok'), msg=ok_result)
+        good2 = "<html><script>var s = `<style></style>`;</script></html>"
+        ok2 = json.loads(asyncio.run(code_tools.write_new_file(
+            'backtick_balanced.html',
+            project_path=str(self.project_path),
+            new_content=good2,
+        )))
+        self.assertTrue(ok2.get('ok'), msg=ok2)
+        bad = "<html><script>var s = `x`;</html>"
+        bad_result = json.loads(asyncio.run(code_tools.write_new_file(
+            'backtick_real_unclosed.html',
+            project_path=str(self.project_path),
+            new_content=bad,
+        )))
+        self.assertFalse(bad_result.get('ok'), msg=bad_result)
+        self.assertEqual(bad_result.get('error_name'), 'HTML_TAG_MISMATCH_PRE_WRITE')
+    def test_pre_write_html_prose_quotes_do_not_hide_real_missing_close(self):
+        # CR-H r2 (audit AUDIT-H-1): the r1 global quote-strip blanked the REAL
+        # unclosed <script> between two prose quotes and passed ok:true. The
+        # region-aware strip must refuse this BEFORE write (auditor input).
+        content = '<html><p>He said "hello</p><script>var x=1;</html>"'
+        result = json.loads(asyncio.run(code_tools.write_new_file(
+            'prose_quotes_missing_close.html',
+            project_path=str(self.project_path),
+            new_content=content,
+        )))
+        self.assertFalse(result.get('ok'), msg=result)
+        self.assertEqual(result.get('error_name'), 'HTML_TAG_MISMATCH_PRE_WRITE')
+        self.assertIn('1 <script> vs 0 </script>', result.get('detail', ''))
+        self.assertFalse((self.project_path / 'prose_quotes_missing_close.html').exists())
+        # Balanced prose quotes around a BALANCED script still pass.
+        good = '<html><p>He said "hello"</p><script>var x=1;</script></html>'
+        ok_result = json.loads(asyncio.run(code_tools.write_new_file(
+            'prose_quotes_balanced.html',
+            project_path=str(self.project_path),
+            new_content=good,
+        )))
+        self.assertTrue(ok_result.get('ok'), msg=ok_result)
+
+    def test_pre_write_html_close_inside_js_string_ends_region(self):
+        # CR-H r3 (AUDIT-H-2): a literal </script> INSIDE a JS string STILL ends
+        # the raw-text region (real HTML parser rule), leaving the later real
+        # </script> unmatched -> refused BEFORE write, same detail as HEAD.
+        # r2 wrongly passed this; the rename pins the corrected semantics.
+        content = '<html><script>var s = "</script>"; var y=2;</script></html>'
+        result = json.loads(asyncio.run(code_tools.write_new_file(
+            'close_inside_string.html',
+            project_path=str(self.project_path),
+            new_content=content,
+        )))
+        self.assertFalse(result.get('ok'), msg=result)
+        self.assertEqual(result.get('error_name'), 'HTML_TAG_MISMATCH_PRE_WRITE')
+        self.assertIn('1 <script> vs 2 </script>', result.get('detail', ''))
+        self.assertFalse((self.project_path / 'close_inside_string.html').exists())
+    def test_pre_write_html_raw_close_in_string_hides_real_unclosed_style(self):
+        # CR-H r4 (audit AUDIT-H-2 counterexample h_raw_script, verbatim): the
+        # literal </script> inside the JS string ends the script raw-text region;
+        # the <style> after it is REAL and unclosed. html.parser counts script
+        # 1/1 (balanced) and style 1/0 -> refuse on STYLE before write.
+        content = '<html><script>var s="</script><style>";</script></html>'
+        result = json.loads(asyncio.run(code_tools.write_new_file(
+            'h_raw_script.html',
+            project_path=str(self.project_path),
+            new_content=content,
+        )))
+        self.assertFalse(result.get('ok'), msg=result)
+        self.assertEqual(result.get('error_name'), 'HTML_TAG_MISMATCH_PRE_WRITE')
+        self.assertIn('1 <style> vs 0 </style>', result.get('detail', ''))
+        self.assertFalse((self.project_path / 'h_raw_script.html').exists())
+
+    def test_pre_write_html_raw_close_in_css_string_hides_real_unclosed_script(self):
+        # CR-H r3 (audit AUDIT-H-2 counterexample h_raw_style, verbatim): the
+        # literal </style> inside the CSS string ends the style region; the
+        # <script> after it is REAL and unclosed. r3 must refuse BEFORE write.
+        content = '<html><style>.a{content:"</style><script>"}</style></html>'
+        result = json.loads(asyncio.run(code_tools.write_new_file(
+            'h_raw_style.html',
+            project_path=str(self.project_path),
+            new_content=content,
+        )))
+        self.assertFalse(result.get('ok'), msg=result)
+        self.assertEqual(result.get('error_name'), 'HTML_TAG_MISMATCH_PRE_WRITE')
+        self.assertIn('1 <script> vs 0 </script>', result.get('detail', ''))
+        self.assertFalse((self.project_path / 'h_raw_style.html').exists())
+    def test_pre_write_html_attr_tag_shape_does_not_hide_real_unclosed_style(self):
+        # CR-H r4 (audit AUDIT-H-3 counterexample 1, verbatim): the <script> inside
+        # the quoted attribute data-x is NOT a real tag (html.parser does not fire
+        # for it). The real <style> is unclosed -> refuse BEFORE write. r1-r3 regex
+        # treated the attribute text as a real region and blanked the unclosed style
+        # (false NEGATIVE vs HEAD).
+        content = '<div data-x="<script>"><style>x"</script></div>'
+        result = json.loads(asyncio.run(code_tools.write_new_file(
+            'h3_attr_script.html',
+            project_path=str(self.project_path),
+            new_content=content,
+        )))
+        self.assertFalse(result.get('ok'), msg=result)
+        self.assertEqual(result.get('error_name'), 'HTML_TAG_MISMATCH_PRE_WRITE')
+        self.assertIn('1 <style> vs 0 </style>', result.get('detail', ''))
+        self.assertFalse((self.project_path / 'h3_attr_script.html').exists())
+
+    def test_pre_write_html_attr_tag_shape_does_not_hide_real_unclosed_script(self):
+        # CR-H r4 (audit AUDIT-H-3 counterexample 2, verbatim): mirror with the
+        # attribute carrying <style> and a real unclosed <script>.
+        content = '<div data-x="<style>"><script>x"</style></div>'
+        result = json.loads(asyncio.run(code_tools.write_new_file(
+            'h3_attr_style.html',
+            project_path=str(self.project_path),
+            new_content=content,
+        )))
+        self.assertFalse(result.get('ok'), msg=result)
+        self.assertEqual(result.get('error_name'), 'HTML_TAG_MISMATCH_PRE_WRITE')
+        self.assertIn('1 <script> vs 0 </script>', result.get('detail', ''))
+        self.assertFalse((self.project_path / 'h3_attr_style.html').exists())
 
     def test_t1_metadata_is_compact_and_contextual(self):
         old_db = code_tools._SESSIONS_DB

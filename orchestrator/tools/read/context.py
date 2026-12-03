@@ -218,7 +218,7 @@ async def read_file_range(
         except OSError:
             size_bytes = None
         return fo.json_error(
-            f"Binary file unsupported by read_file_range: {file_path}",
+            f"Binary file on disk unsupported by read_file_range (the file already on disk is binary): {file_path}",
             error_name="BINARY_FILE_UNSUPPORTED", type="UNSUPPORTED_MEDIA_TYPE",
             severity="ERROR", retryable=False,
             suffix=fp.suffix.lower(), size_bytes=size_bytes,

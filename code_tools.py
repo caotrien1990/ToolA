@@ -5518,7 +5518,7 @@ def _communicate_with_tree_timeout(proc, timeout: int, *, is_windows: bool,
 async def run_project_command(
     project_path: str,
     command: list[str] | str,
-    timeout: int = 120,
+    timeout: int = 60,  # F-A41: synced with published schema default (registry_data.py timeout.default=60); dispatcher passes only caller fields, so this signature governs omitted-timeout calls
     timeout_ms: int = 0,
     shell_mode: str = "auto",
     command_encoding: str = "plain",
@@ -6268,6 +6268,21 @@ async def run_project_command(
             elif skip_backup:
                 p["backup_info"] = {"ran": False, "ok": None,
                                     "reason": "skip_backup_requested"}
+        # F-A40 (event 3620044): cmd metacharacter escaping is containment and
+        # stays, but it must not be SILENT -- a chained `git log && git status`
+        # ran as one command with a literal '&&' argument (fatal: bad revision).
+        # Disclose when the escaped launch string differs from the raw command.
+        if resolved_mode == "cmd" and isinstance(raw_str, str):
+            _fa40_escaped = _cmd_escape(raw_str)
+            if _fa40_escaped != raw_str:
+                p["cmd_escape_applied"] = True
+                p["cmd_escape_note"] = (
+                    "cmd.exe metacharacters (& | && || ( ) < > ^ %) outside double quotes "
+                    "were escaped with ^ and % doubled, so shell chaining/redirection did "
+                    "NOT run: the command executed as a single literal command line. For "
+                    "multi-step work use separate run_project_command calls or "
+                    "run_project_test_script."
+                )
         return p
 
     def _readiness_proto() -> str:
@@ -6723,6 +6738,20 @@ async def run_project_command(
                 "timed_out": timed_out,
                 # F-A2: machine-readable error taxonomy for timeouts.
                 **({"error_name": "COMMAND_TIMEOUT"} if timed_out else {}),
+                # F-B2: name the CAUSE (configured timeout vs elapsed) instead
+                # of a bare COMMAND_TIMEOUT that reads as a command failure.
+                **({"timeout_cause": {
+                    "configured_timeout_seconds": int(timeout or 0),
+                    "elapsed_seconds": round(time.time() - start, 3),
+                    "stopped_by": "configured_timeout",
+                    "note": (
+                        "the command hit the timeout configured on THIS call "
+                        "(timeout=%ds); the process tree was killed at that "
+                        "budget, it did not fail on its own. Read stdout/stderr "
+                        "for partial output, then raise timeout deliberately, "
+                        "use background=true, or narrow the command."
+                    ) % int(timeout or 0),
+                }} if timed_out else {}),
                 **({"process_evidence": proc_evidence} if proc_evidence else {}),
                 "background": False,
                 "interactive": bool(interactive),
@@ -10181,6 +10210,21 @@ async def run_project_test_script(
         "timed_out": timed_out,
         # F-A2: machine-readable error taxonomy for timeouts (matches COMMAND_TIMEOUT in run_project_command).
         **({"error_name": "SCRIPT_TIMEOUT"} if timed_out else {}),
+        # F-B2: name the CAUSE with the measured numbers -- the configured
+        # timeout YOU passed vs the elapsed wall clock -- instead of a bare
+        # SCRIPT_TIMEOUT that reads as a code/server failure. Same family as
+        # the F-B1 errorname fix (configured/elapsed already on the payload).
+        **({"timeout_cause": {
+            "configured_timeout_seconds": int(timeout or 0),
+            "elapsed_seconds": round(time.time() - start_t, 3),
+            "stopped_by": "configured_timeout",
+            "note": (
+                "the script hit the timeout configured on THIS call "
+                "(timeout=%ds); it is not evidence of a code or server "
+                "failure. Read stdout/stderr for partial progress, then "
+                "raise timeout deliberately or narrow the script."
+            ) % int(timeout or 0),
+        }} if timed_out else {}),
         # #29: the tree kill of a timeout, or a descendant that still held the
         # pipes after the script exited -- evidence; ok stays rc/timed_out.
         **({"process_evidence": proc_evidence} if proc_evidence else {}),
@@ -14523,7 +14567,7 @@ async def validate_encoding(file_path: str, project_path: str = "",
         return json.dumps({"ok": False, "error": f"File not found: {file_path}", "ca_next_action": "check_file_path"})
     if _is_binary_file(fp):
         return _json_error(
-            f"Binary file unsupported by validate_encoding: {file_path}",
+            f"Binary file on disk unsupported by validate_encoding (the file already on disk is binary): {file_path}",
             error_name="BINARY_FILE_UNSUPPORTED",
             type="UNSUPPORTED_MEDIA_TYPE",
             severity="CRITICAL",

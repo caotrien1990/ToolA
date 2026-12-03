@@ -16,6 +16,34 @@ from typing import Any, Callable
 from orchestrator.server.fair_admission import FAIR_ADMISSION
 from orchestrator import phase_timing as _phase_timing  # Step 0.4: ORCH_PHASE_TIMING
 
+# CR-C22 r7 (AUDIT-C22-6): per-TASK cancel-hook registry shared by ALL lanes.
+# One entry per owner task: original cancel method, one wrapper, one
+# done-callback, and the set of lanes currently registered for that task.
+_FC22_REGISTRY_LOCK = threading.RLock()
+_FC22_TASK_HOOKS: dict[Any, dict[str, Any]] = {}
+
+
+def _fc22_owner_no_consumer(owner: Any) -> bool:
+    # CR-C22 r9 (AUDIT-C22-9): True when the owner can NEVER take its wait
+    # entry again: cancel-requested (cancelled() or cancelling() > 0) OR
+    # terminal with an exception (done() and exception() is not None).
+    # A LIVE owner, an uncancel() owner (cancelling() back to 0), and a
+    # terminal SUCCESS owner (result, no exception) still have a consumer.
+    _cancelled = getattr(owner, 'cancelled', None)
+    _cancelling = getattr(owner, 'cancelling', None)
+    if (callable(_cancelled) and _cancelled()) or (callable(_cancelling) and _cancelling() > 0):
+        return True
+    _done = getattr(owner, 'done', None)
+    if callable(_done) and _done():
+        _exception = getattr(owner, 'exception', None)
+        if callable(_exception):
+            try:
+                return _exception() is not None
+            except BaseException:
+                # cancelled()/concurrent state race: treat as no consumer
+                return True
+    return False
+
 class ExecutorLaneError(RuntimeError):
     error_name = "EXECUTOR_LANE_ERROR"
     rejection_reason = "lane_error"
@@ -91,6 +119,12 @@ class ExecutorLane:
         self._active_since: dict[str, float] = {}
         self._futures: dict[str, Future] = {}
         self._work_id_counter = 0  # F-I1: monotonic counter replaces uuid4 for work_id
+        # F-C22: per-owner queue-wait attribution (submitting asyncio task -> ms)
+        self._wait_owner_by_work: dict[str, Any] = {}
+        self._last_wait_by_caller: dict[Any, tuple[Any, float]] = {}
+        # CR-C22 r6 (AUDIT-C22-5): armed-cleanup state per owner task
+        # (original cancel method, done-callback handle); popped on disarm.
+        self._fc22_armed: dict[Any, Any] = {}
 
     @property
     def accepting(self) -> bool:
@@ -120,6 +154,137 @@ class ExecutorLane:
         with self._lock:
             return self._status_locked()
 
+    def take_queue_wait_ms(self, owner: Any) -> float | None:
+        """F-C22: measured queue wait for one owner's most recent work item,
+        popped. run() captures the submitting asyncio task and takes its own
+        entry after the work completes (success OR failure); None when that
+        owner had no lane wait. Keyed by task object, never a thread ident.
+        CR-C22 r2: entries are (owner, wait_ms) tuples; the owner check keeps
+        a stale entry from being read as this call's wait."""
+        with self._lock:
+            entry = self._last_wait_by_caller.pop(owner, None)
+        if entry is None:
+            return None
+        entry_owner, wait_ms = entry
+        # CR-C22 r7: the consumer took the entry; release the kept hook
+        # registration so the registry can restore the original cancel.
+        self._fc22_disarm_owner_cleanup(owner)
+        return wait_ms if entry_owner is owner else None
+
+    def _fc22_drop_terminal_owner(self, owner: Any) -> None:
+        # CR-C22 r5/r7/r9: an owner with NO remaining take consumer drops its
+        # wait entry by identity: cancel-requested (cancelled() or
+        # cancelling()>0) OR terminal FAILED (done() with an exception).
+        # A LIVE caller, an uncancel() caller, and a terminal SUCCESS caller
+        # keep the entry for take (keep-until-take contracts). Idempotent;
+        # metrics untouched.
+        if owner is None:
+            return
+        if _fc22_owner_no_consumer(owner):
+            with self._lock:
+                self._last_wait_by_caller.pop(owner, None)
+        # CR-C22 r7: a terminal task needs no further hooks; release this
+        # lane registration (registry restores cancel when fully empty).
+        _done = getattr(owner, 'done', None)
+        if callable(_done) and _done():
+            self._fc22_disarm_owner_cleanup(owner)
+
+    def _fc22_arm_owner_cleanup(self, owner: Any) -> None:
+        # CR-C22 r7 (AUDIT-C22-6): cancel-method ownership is per TASK, not
+        # per lane. ONE module-level registry entry per owner task holds the
+        # original cancel method, ONE wrapper, ONE done-callback, and a set
+        # of registered lanes. arm() adds this lane to the set; the wrapper
+        # is installed only on the FIRST registration (depth always <= 1).
+        # The wrapper drops the wait entry on EVERY registered lane, so a
+        # post-SUCCESS external cancel (AUDIT-C22-7) still cleans the entry
+        # of a lane whose run() already returned.
+        if owner is None:
+            return
+        with _FC22_REGISTRY_LOCK:
+            state = _FC22_TASK_HOOKS.get(owner)
+            if state is None:
+                _orig = getattr(owner, 'cancel', None)
+                _orig = _orig if callable(_orig) else None
+                state = {'orig': _orig, 'wrapper': None, 'cb': None, 'lanes': set()}
+                _FC22_TASK_HOOKS[owner] = state
+            state['lanes'].add(self)
+            if state['wrapper'] is None and state['orig'] is not None:
+                _orig_cancel = state['orig']
+                def _fc22_cancel(*a: Any, **k: Any) -> Any:
+                    with _FC22_REGISTRY_LOCK:
+                        _lanes = tuple(_FC22_TASK_HOOKS.get(owner, {}).get('lanes', ()))
+                    for _l in _lanes:
+                        _l._fc22_drop_terminal_owner(owner)
+                    return _orig_cancel(*a, **k)
+                try:
+                    owner.cancel = _fc22_cancel  # type: ignore[method-assign]
+                    state['wrapper'] = _fc22_cancel
+                except (AttributeError, TypeError):
+                    state['orig'] = None
+            if state['cb'] is None:
+                _adc = getattr(owner, 'add_done_callback', None)
+                if callable(_adc):
+                    def _fc22_done_cb(_t: Any, o: Any = owner) -> None:
+                        with _FC22_REGISTRY_LOCK:
+                            _lanes = tuple(_FC22_TASK_HOOKS.get(o, {}).get('lanes', ()))
+                        for _l in _lanes:
+                            _l._fc22_drop_terminal_owner(o)
+                    _adc(_fc22_done_cb)
+                    state['cb'] = _fc22_done_cb
+        with self._lock:
+            self._fc22_armed[owner] = True
+
+    def _fc22_disarm_owner_cleanup(self, owner: Any) -> None:
+        # CR-C22 r7/r8 (AUDIT-C22-6/8): remove THIS lane's ACTIVE registration
+        # only. A lane with an UNTAKEN wait entry stays in the registry lane
+        # set (regardless of other lanes) so the shared cancel wrapper and
+        # done-callback iterate EVERY lane that still holds an entry of this
+        # task -- multi-lane untaken SUCCESS + external cancel cleans ALL of
+        # them BEFORE close. The entry leaves the set only via take or drop.
+        # When the set empties, restore the ORIGINAL cancel method (guarded)
+        # and remove the done-callback; no orphan wrapper, any disarm order.
+        if owner is None:
+            return
+        with self._lock:
+            self._fc22_armed.pop(owner, None)
+            _has_entry = owner in self._last_wait_by_caller
+        # CR-C22 r9: drop ONLY for a terminal owner with no take consumer.
+        # A LIVE cancel-requested owner (caught-cancel / uncancel path) keeps
+        # the entry here; the cancel-wrapper/done-callback drop route handles
+        # it at cancel request / terminal state (r8 caught-uncancel contract).
+        _fc22_done_fn = getattr(owner, 'done', None)
+        _fc22_terminal = callable(_fc22_done_fn) and _fc22_done_fn()
+        with _FC22_REGISTRY_LOCK:
+            state = _FC22_TASK_HOOKS.get(owner)
+            if state is None:
+                return
+            if _has_entry and not (_fc22_terminal and _fc22_owner_no_consumer(owner)):
+                # keep this lane registered until the entry is taken/dropped
+                state['lanes'].add(self)
+                with self._lock:
+                    self._fc22_armed[owner] = True
+                return
+            if _has_entry:
+                with self._lock:
+                    self._last_wait_by_caller.pop(owner, None)
+            state['lanes'].discard(self)
+            if state['lanes']:
+                return
+            _FC22_TASK_HOOKS.pop(owner, None)
+        _orig = state['orig']
+        if state['wrapper'] is not None and _orig is not None:
+            try:
+                if getattr(owner, 'cancel', None) is state['wrapper']:
+                    owner.cancel = _orig  # type: ignore[method-assign]
+            except (AttributeError, TypeError):
+                pass
+        _remove = getattr(owner, 'remove_done_callback', None)
+        if state['cb'] is not None and callable(_remove):
+            try:
+                _remove(state['cb'])
+            except (ValueError, RuntimeError):
+                pass
+
     def _invoke(self, work_id: str, submitted_at: float, func: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         started_at = time.monotonic()
         with self._lock:
@@ -134,6 +299,14 @@ class ExecutorLane:
             self._total_queue_wait_ms += wait_ms
             self._queue_wait_observations += 1
             self._max_queue_wait_ms = max(self._max_queue_wait_ms, wait_ms)
+            # F-C22: per-item attribution for the events.queue_wait_ms column.
+            # Owner = the submitting asyncio task (recorded in _submit); the
+            # worker thread fills the measured value here under the same lock.
+            # CR-C22 r2: store (owner, wait) so take can verify the entry belongs
+            # to THIS work item, never a later submission's wait.
+            _fc22_owner = self._wait_owner_by_work.pop(work_id, None)
+            if _fc22_owner is not None:
+                self._last_wait_by_caller[_fc22_owner] = (_fc22_owner, wait_ms)
         failed = False
         try:
             return func(*args, **kwargs)
@@ -151,6 +324,24 @@ class ExecutorLane:
                 self._max_service_time_ms = max(self._max_service_time_ms, service_ms)
                 if failed:
                     self._failed += 1
+                    # CR-C22 r3 (AUDIT-C22-3): a failed work item will never be
+                    # taken by the wrapper (it raises), and a direct lane.run()
+                    # caller never takes at all. Drop the owner entry here so a
+                    # completed/failed Task is not retained. Success keeps it for
+                    # the wrapper take (attribution).
+                    if _fc22_owner is not None:
+                        self._last_wait_by_caller.pop(_fc22_owner, None)
+                elif _fc22_owner is not None:
+                    # CR-C22 r4 (AUDIT-C22-4): cancel-after-start. The owner was
+                    # popped from _wait_owner_by_work above, so run() finally has
+                    # no owner to clean; a direct caller has no wrapper cleanup.
+                    # If the owner task is ALREADY done (cancelled or finished)
+                    # nobody will take its wait entry -> drop it here by identity.
+                    # A live wrapper owner is not done, so its entry stays for the
+                    # wrapper take (attribution preserved).
+                    _fc22_done = getattr(_fc22_owner, 'done', None)
+                    if callable(_fc22_done) and _fc22_done():
+                        self._last_wait_by_caller.pop(_fc22_owner, None)
 
     def _future_done(self, work_id: str, future: Future) -> None:
         with self._lock:
@@ -160,6 +351,13 @@ class ExecutorLane:
                 self._queued = max(0, self._queued - 1)
                 self._completed += 1
                 self._cancelled += 1
+                # CR-C22 r3 (AUDIT-C22-3): cancelled before the executor started
+                # -> _invoke never ran, so the owner registration is still here.
+                # Drop it (and any stale wait entry) on the worker side too; the
+                # run() finally covers the caller side. Idempotent pops.
+                _fc22_owner = self._wait_owner_by_work.pop(work_id, None)
+                if _fc22_owner is not None:
+                    self._last_wait_by_caller.pop(_fc22_owner, None)
 
     def _expire_queued(self, work_id: str, future: Future) -> ExecutorLaneQueueWaitExceeded | None:
         with self._lock:
@@ -172,12 +370,13 @@ class ExecutorLane:
             self._rejected += 1
             self._rejection_counts["queue_wait_budget_exceeded"] += 1
             self._pending_since.pop(work_id, None)
+            self._wait_owner_by_work.pop(work_id, None)  # F-C22: expired work never runs
             self._queued = max(0, self._queued - 1)
             error = ExecutorLaneQueueWaitExceeded(self.name, f"executor lane '{self.name}' did not start within {self.queue_wait_timeout:.3f}s queue wait budget", self._status_locked())
         future.cancel()
         return error
 
-    def _submit(self, func: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Future, str]:
+    def _submit(self, func: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any], owner: Any = None) -> tuple[Future, str]:
         submitted_at = time.monotonic()
         # F-I1: monotonic counter instead of uuid4 (process-local, no syscall)
         with self._lock:
@@ -194,6 +393,8 @@ class ExecutorLane:
             self._queued += 1
             self._submitted += 1
             self._pending_since[work_id] = submitted_at
+            # F-C22: attribute the measured wait to the submitting task.
+            self._wait_owner_by_work[work_id] = owner
             self._high_watermark = max(self._high_watermark, self._active + self._queued)
             try:
                 future = self._executor.submit(self._invoke, work_id, submitted_at, func, args, kwargs)
@@ -201,6 +402,7 @@ class ExecutorLane:
                 self._queued = max(0, self._queued - 1)
                 self._submitted = max(0, self._submitted - 1)
                 self._pending_since.pop(work_id, None)
+                self._wait_owner_by_work.pop(work_id, None)  # F-C22
                 raise
             self._futures[work_id] = future
             future.add_done_callback(lambda done, wid=work_id: self._future_done(wid, done))
@@ -208,7 +410,17 @@ class ExecutorLane:
 
     async def run(self, func: Callable[..., Any], /, *args: Any, queue_wait_deadline: float | None = None,
                   completion_callback=None, **kwargs: Any) -> Any:
-        future, work_id = self._submit(func, args, kwargs)
+        # F-C22: capture the OWNER task here (run() executes in the caller's
+        # task); _submit may be called from other contexts where current_task
+        # is None, so the owner is passed explicitly.
+        _fc22_owner = asyncio.current_task()
+        future, work_id = self._submit(func, args, kwargs, owner=_fc22_owner)
+        # CR-C22 r5: arm terminal-state cleanup on the caller task itself
+        # (done-callback + first-cancel hook). The done-callback is the
+        # load-bearing route for a caught-cancel caller that finishes after
+        # the worker; the cancel hook drops the entry at the first cancel
+        # request (defense in depth, also covers a caller that never finishes).
+        self._fc22_arm_owner_cleanup(_fc22_owner)
         if completion_callback is not None:
             future.add_done_callback(completion_callback)
         wrapped = asyncio.wrap_future(future)
@@ -240,6 +452,23 @@ class ExecutorLane:
             raise
         finally:
             deadline.cancel()
+            # CR-C22 r3 (AUDIT-C22-3): a work item that never ran (cancelled
+            # before start / expired) leaves its owner in _wait_owner_by_work;
+            # _invoke never popped it. Drop it here so no completed/cancelled
+            # Task stays strongly referenced. A work item that DID run had its
+            # owner popped by _invoke, so this is a no-op on the success path
+            # and the wrapper can still take the measured wait (attribution).
+            with self._lock:
+                _fc22_owner_run = self._wait_owner_by_work.pop(work_id, None)
+                if _fc22_owner_run is not None:
+                    self._last_wait_by_caller.pop(_fc22_owner_run, None)
+            # CR-C22 r7 (AUDIT-C22-6/7): the per-task hook registry owns the
+            # cancel wrapper; disarm only removes THIS lane's registration.
+            # The wrapper persists while ANY lane holds an entry or an
+            # untaken wait entry exists (post-SUCCESS external cancel must
+            # still drop it). No per-lane cancel snapshot/restore. Runs AFTER
+            # the never-ran cleanup so an exception path leaves no entry.
+            self._fc22_disarm_owner_cleanup(_fc22_owner)
     def submit(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future:
         """Submit work while preserving bounded admission and lane metrics."""
         future, _ = self._submit(func, args, kwargs)
@@ -264,6 +493,17 @@ class ExecutorLane:
                 shutdown_now = False
         if shutdown_now:
             self._executor.shutdown(wait=drained, cancel_futures=not drained)
+        # CR-C22 r3 (AUDIT-C22-3): after drain/close no work item can still be
+        # taken, so any residual owner/wait registration is a leak (e.g. a
+        # direct lane.run() success owner nobody took, or a cancel raced past
+        # the per-call cleanup). Sweep both maps; metrics are untouched.
+        with self._lock:
+            self._wait_owner_by_work.clear()
+            self._last_wait_by_caller.clear()
+            # CR-C22 r6: backstop disarm for owners whose run() kept the
+            # hooks (cancel-requested) and never reached terminal state.
+            for _fc22_o in list(self._fc22_armed):
+                self._fc22_disarm_owner_cleanup(_fc22_o)
         result = self.status()
         result["drained"] = drained
         result["drain_timeout_seconds"] = max(0.0, float(drain_timeout))
@@ -359,6 +599,7 @@ async def run_in_executor_lane(
     **kwargs: Any,
 ) -> Any:
     lane = get_executor_lane(name)
+    _fc22_owner = asyncio.current_task()  # F-C22: unique per concurrent call
     deadline = time.monotonic() + lane.queue_wait_timeout
     permit = await FAIR_ADMISSION.acquire(name, deadline=deadline)
     # Step 0.4: fair admission passed. The recorder (if any) rides a ContextVar
@@ -386,11 +627,25 @@ async def run_in_executor_lane(
             _phase_timing.reset_current(_pt_tok)
             _holder_trace.reset_current_tool(_holder_tok)
     try:
-        return await lane.run(_pt_run, *args, queue_wait_deadline=deadline,
-                              completion_callback=lambda _done: permit.release(), **kwargs)
+        _fc22_result = await lane.run(_pt_run, *args, queue_wait_deadline=deadline,
+                                      completion_callback=lambda _done: permit.release(), **kwargs)
+        # F-C22: take THIS call's measured lane queue wait (owner-keyed, popped).
+        _fc22_wait = lane.take_queue_wait_ms(_fc22_owner)
+        # F-C22: the executor lane MEASURES its queue wait but only aggregated it
+        # into lane stats; the per-event events.queue_wait_ms column stayed NULL
+        # on this path. Stamp the measured wait onto a dict payload so the
+        # dispatcher envelope -> _compact_accounting_result -> store persists it.
+        # setdefault: a tool that already reports its own queue_wait_ms wins.
+        # >0 only: an unqueued call keeps its old payload shape (no new key).
+        if isinstance(_fc22_result, dict) and _fc22_wait is not None and _fc22_wait > 0:
+            _fc22_result.setdefault("queue_wait_ms", int(round(_fc22_wait)))
+        return _fc22_result
     except BaseException:
         # No Future means no completion callback. Idempotence covers all races.
         permit.release()
+        # CR-C22 r2: a failed/cancelled call must not leave its owner task
+        # retained in _last_wait_by_caller (take only ran on success before).
+        lane.take_queue_wait_ms(_fc22_owner)
         raise
 
 

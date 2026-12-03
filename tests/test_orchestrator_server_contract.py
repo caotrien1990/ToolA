@@ -4282,6 +4282,85 @@ class TestCouncilUiOrdering(unittest.IsolatedAsyncioTestCase):
             finally:
                 orchestrator_server._HERE = old_here
         self.assertEqual(payload['reply_event']['text'], 'OK')
+    async def test_fb3_truncated_reply_keeps_tail_and_full_artifact(self):
+        # F-B3: the old head-only cut dropped the middle AND the final summary
+        # with no recovery pointer when raw_reply <= 2000. Now head+tail are
+        # kept and the FULL visible reply lands on disk behind [full_output:].
+        old_here = orchestrator_server._HERE
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.council').mkdir()
+            orchestrator_server._HERE = root
+            try:
+                req_evt = orchestrator_server._council_append_event(
+                    {'type': 'message', 'from': 'user', 'to': 'ope', 'text': 'q'})
+                middle = 'M' * 1700
+                reply = 'HEAD_MARK ' + middle + ' FINAL_SUMMARY'
+                self.assertLess(len(reply), 2000)  # no A-1 artifact pre-exists
+                payload = orchestrator_server._council_build_dispatch_reply(
+                    'ope', 'user', req_evt,
+                    {'ok': True, 'returncode': 0, 'reply': reply}, 'broker')
+                text = payload['reply_event']['text']
+                self.assertIn('HEAD_MARK', text)
+                self.assertIn('FINAL_SUMMARY', text)
+                self.assertIn('truncated', text)
+                self.assertIn('[full_output:', text)
+                art = Path(payload['full_output_path'])
+                self.assertTrue(art.is_file())
+                self.assertEqual(art.read_text(encoding='utf-8'), reply)
+            finally:
+                orchestrator_server._HERE = old_here
+
+    async def test_fb3_short_reply_unchanged_no_artifact(self):
+        old_here = orchestrator_server._HERE
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.council').mkdir()
+            orchestrator_server._HERE = root
+            try:
+                req_evt = orchestrator_server._council_append_event(
+                    {'type': 'message', 'from': 'user', 'to': 'ope', 'text': 'q'})
+                payload = orchestrator_server._council_build_dispatch_reply(
+                    'ope', 'user', req_evt,
+                    {'ok': True, 'returncode': 0, 'reply': 'OK'}, 'broker')
+                self.assertEqual(payload['reply_event']['text'], 'OK')
+                self.assertEqual(payload['full_output_path'], '')
+            finally:
+                orchestrator_server._HERE = old_here
+    async def test_audit_b3_no_unrecoverable_cut_on_artifact_failure(self):
+        # CR-B3 r2 (audit AUDIT-B3-1): artifact write OSError must NOT leave a
+        # cut reply with no recovery pointer. Auditor input: 1940-char reply,
+        # Path.write_text mocked to OSError; assertion: full_output_path OR
+        # reply_event.text == the original full reply.
+        reply = 'HEAD_MARK ' + 'UNIQUE_MIDDLE_0123456789' * 80 + ' TAIL_MARK'
+        self.assertEqual(len(reply), 1940)
+        old_here = orchestrator_server._HERE
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.council').mkdir()
+            orchestrator_server._HERE = root
+            try:
+                req_evt = orchestrator_server._council_append_event(
+                    {'type': 'message', 'from': 'user', 'to': 'ope', 'text': 'q'})
+                with mock.patch.object(
+                        orchestrator_server, '_council_output_contract_enabled',
+                        return_value=True), \
+                     mock.patch.object(
+                        Path, 'write_text',
+                        side_effect=OSError('AUDIT_DISK_FULL')):
+                    payload = orchestrator_server._council_build_dispatch_reply(
+                        'ope', 'user', req_evt,
+                        {'ok': True, 'returncode': 0, 'reply': reply}, 'broker')
+                actual = payload['reply_event']['text']
+                self.assertTrue(
+                    bool(payload['full_output_path']) or actual == reply,
+                    msg={'returned_chars': len(actual), 'input_chars': len(reply)})
+                self.assertEqual(actual, reply)
+                self.assertEqual(payload['reply_text'], reply)
+                self.assertTrue(payload['artifact_write_failed'])
+                self.assertNotIn('truncated', actual)
+            finally:
+                orchestrator_server._HERE = old_here
 
     async def test_enqueue_emits_no_queued_event_and_keeps_order(self):
         agent = sorted(orchestrator_server._COUNCIL_AGENTS)[0]

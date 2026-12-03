@@ -1863,7 +1863,10 @@ def _session_active_today(conn, session_id: str) -> bool:
     three carrying an identical ended_at. Activity decides, not the date."""
     try:
         row = conn.execute(
-            "SELECT 1 FROM events WHERE session_id=? AND created_at>=? LIMIT 1",
+            "SELECT 1 FROM events WHERE session_id=? AND substr(created_at,1,19)>=? LIMIT 1",
+            # F-B41: substr(...,1,19) strips any +HH:MM offset before the
+            # string compare; offset-bearing rows keep the LOCAL wall-clock
+            # prefix, so legacy naive rows and new rows compare identically.
             (session_id, datetime.now().date().isoformat()),
         ).fetchone()
         return row is not None
@@ -2552,7 +2555,7 @@ def _log_session_event(session_id: str, tool_name: str, body: dict, result: dict
         evidence = metadata.get("evidence")
         evidence_json = _session_payload_json(evidence, session_key=session_id) if evidence is not None else None
         natural = _make_natural_log_line(tool_name, target, range_label, duration_ms, status)
-        now = datetime.now().isoformat(timespec="seconds")
+        now = datetime.now().astimezone().isoformat(timespec="seconds")  # F-B41: offset-bearing local ISO; old rows stay naive local (no migration), same TEXT class so string cutoffs keep working
         audit_id = str(audit_id or "").strip() or None
         result_json = _session_payload_json(result, session_key=session_id) if isinstance(result, dict) else None
         columns = """session_id, tool_name, tool_origin, action_type, status,
@@ -2615,7 +2618,7 @@ def _record_error_resolution(session_id: str, resolves_event_id: int,
     except (TypeError, ValueError) as exc:
         raise ValueError("resolves_event_id must be an integer") from exc
     evidence_json = json.dumps(evidence, ensure_ascii=False) if evidence is not None else None
-    now = datetime.now().isoformat(timespec="seconds")
+    now = datetime.now().astimezone().isoformat(timespec="seconds")  # F-B41: offset-bearing, same instant as legacy naive-local rows
 
     def _record(conn):
         source = conn.execute(

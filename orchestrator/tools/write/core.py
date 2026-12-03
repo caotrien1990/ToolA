@@ -245,6 +245,48 @@ def _path_lock(paths: list[Path]):
             entry._dec()
 
 
+def _html_rawtext_tag_counts(content: str) -> dict:
+    """CR-H r4 (audit AUDIT-H-3, leader-designated direction (a)): count REAL
+    script/style open and close tags with the stdlib html.parser instead of
+    regex. HTMLParser fires handle_starttag/handle_endtag only for real tags:
+    tag-shaped text inside a quoted attribute value does NOT fire (the r1-r3
+    regex open_re treated it as a real region and blanked a real unclosed
+    element -> false NEGATIVE vs HEAD, AUDIT-H-3 counterexamples). The parser
+    CDATA mode ends a raw-text element at the first literal close tag even
+    inside a JS/CSS string (AUDIT-H-2 rule), and an escaped close (backslash
+    between < and /) is not a literal close, so the original innerHTML FP
+    stays balanced (AUDIT-H-1 / original claim). Comments are handled by the
+    parser (a <script> inside <!-- --> does not fire). Returns per-tag
+    {opens, closes}; the caller refuses when opens != closes. This closes the
+    old attribute-residual too (parser-balanced attribute cases now accepted).
+    Known parser semantics kept: a stray close with no open still counts as a
+    close (count mismatch -> refuse), matching the HEAD count-based contract."""
+    from html.parser import HTMLParser
+
+    class _RawTextCounter(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.counts = {'script': [0, 0], 'style': [0, 0]}
+
+        def handle_starttag(self, tag, attrs):
+            if tag in self.counts:
+                self.counts[tag][0] += 1
+
+        def handle_startendtag(self, tag, attrs):
+            if tag in self.counts:
+                self.counts[tag][0] += 1
+                self.counts[tag][1] += 1
+
+        def handle_endtag(self, tag):
+            if tag in self.counts:
+                self.counts[tag][1] += 1
+
+    counter = _RawTextCounter()
+    counter.feed(content)
+    counter.close()
+    return {tag: {'opens': oc[0], 'closes': oc[1]} for tag, oc in counter.counts.items()}
+
+
 async def _pre_write_syntax_check(fp: Path, content: str) -> dict:
     import ast
     import json
@@ -395,14 +437,18 @@ async def _pre_write_syntax_check(fp: Path, content: str) -> dict:
     # instead of being caught BEFORE touching disk. Mirrors validate_file's
     # html tag-balance and css brace-balance checks.
     if suffix in (".html", ".htm"):
-        # OpeC7 bughunt F6: strip HTML comments first so a <script> mentioned
-        # inside <!-- ... --> doesn't count as a real tag (false positive on
-        # valid HTML). Attribute-value edge cases stay covered by validate_file
-        # post-write + the skip_pre_write_check escape hatch.
-        _h = re.sub(r"<!--.*?-->", "", content, flags=re.DOTALL)
+        # F-HTML-FP r4 (CR-H, audits AUDIT-H-1/H-2/H-3, leader-designated
+        # direction (a)): count REAL script/style tags with stdlib html.parser
+        # instead of regex + region-blanking. The parser fires start/end events
+        # only for real tags (tag-shaped text in a quoted attribute does NOT
+        # fire -> closes the AUDIT-H-3 false-negative and the old attribute
+        # residual), ends raw-text elements at the first literal close even in
+        # a JS/CSS string (AUDIT-H-2), ignores an escaped close (original FP),
+        # and skips comments. Refuse when real opens != real closes.
+        _counts = _html_rawtext_tag_counts(content)
         for tag in ("script", "style"):
-            opens = len(re.findall(rf"<{tag}[\s>]", _h, re.IGNORECASE))
-            closes = len(re.findall(rf"</{tag}\s*>", _h, re.IGNORECASE))
+            opens = _counts[tag]["opens"]
+            closes = _counts[tag]["closes"]
             if opens != closes:
                 return {
                     "ok": False,
@@ -1715,7 +1761,7 @@ skip_symbol_check :bool =False )->str :
         )
     if ct._is_binary_file (fp ):
         return ct._json_error (
-        f"Binary file unsupported by write_fix: {file_path}",
+        f"Binary file on disk unsupported by write_fix (the existing file is binary; the submitted content was not inspected): {file_path}",
         error_name ="BINARY_FILE_UNSUPPORTED",
         type ="UNSUPPORTED_MEDIA_TYPE",
         severity ="CRITICAL",
@@ -1757,7 +1803,16 @@ skip_symbol_check :bool =False )->str :
             "ca_next_action":"seed_read_file_range_then_retry_write_fix",
             }
         if end_line <start_line :
-            return {"error":f"end_line {end_line} must be >= start_line {start_line}"}
+            # F-A2: the bare {error} shape left error_name unset and dispatch
+            # stamped TOOL_ERROR. Name the fact, consistent with the range
+            # gate above; draft.py names the same reversed shape
+            # RANGE_OUT_OF_BOUNDS, so reuse that name, not a new one.
+            return {
+            "error":f"end_line {end_line} must be >= start_line {start_line}",
+            "error_name":"RANGE_OUT_OF_BOUNDS",
+            "total_lines":total ,
+            "ca_next_action":"swap_start_end_lines_then_retry_write_fix",
+            }
         end =min (end_line ,total )
         # Normalize the caller's new_content to the file's ending so the splice
         # never leaves a mixed CRLF/LF file. A lone "\r" is a line end too
@@ -2333,7 +2388,7 @@ escape_project_root :bool =False ,skip_pre_write_check :bool =False )->str :
     parent_exists =fp .parent .exists ()
     if target_exists and ct._is_binary_file (fp ):
         return ct._json_error (
-        f"Binary file unsupported by write_new_file: {path}",
+        f"Binary file on disk unsupported by write_new_file (the existing target is binary; the submitted content was not inspected): {path}",
         error_name ="BINARY_FILE_UNSUPPORTED",
         type ="UNSUPPORTED_MEDIA_TYPE",
         severity ="CRITICAL",

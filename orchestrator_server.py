@@ -957,6 +957,10 @@ def _compact_accounting_result(result, task_meta: dict) -> dict:
             compact["overall_status"] = str(result.get("overall_status"))[:80]
         if result.get("queue_wait_ms") is not None:
             compact["queue_wait_ms"] = result.get("queue_wait_ms")
+        # F-C31: keep the schema-reject marker so the persisted row is
+        # distinguishable from a handler error without parsing reason.
+        if result.get("schema_reject") is not None:
+            compact["schema_reject"] = bool(result.get("schema_reject"))
         # SD-6 (2026-11-28): keep the small diagnostic scalars the live error
         # payloads carry. Measured: 29 T4 events (PAGE_SUSPECT/T4_BUSY/
         # T4_CALL_TIMEOUT) stored ONLY error_name because this whitelist dropped
@@ -1778,6 +1782,32 @@ def _stage_durable_session_event(
             raise _cf16_annotate_attempts(exc, True, False)
         raise
 
+
+def _fc31_persist_schema_reject(tool_name: str, body: dict, error_name: str,
+                                error_msg: str, agent_id: str) -> None:
+    """F-C31: dispatcher S4 schema rejects used to return BEFORE any event
+    was persisted, so a rejected call never appeared in sessions.db or the
+    durable-audit ledger. Stage ONE minimal reject row through the same
+    durable sink the success path uses (replay-safe, off-loop). Best-effort:
+    a persistence failure must never change the reject answer itself."""
+    try:
+        _fc31_meta = {"agent_id": agent_id or None}
+        _stage_durable_session_event(
+            uuid.uuid4().hex,
+            tool_name,
+            dict(body) if isinstance(body, dict) else {},
+            {"ok": False, "error_name": error_name,
+             "event_kind": "error", "schema_reject": True},
+            0,
+            "error",
+            str(error_msg)[:2000],
+            _fc31_meta,
+        )
+    except Exception:
+        logger.warning(
+            "F-C31 schema-reject event persistence failed tool=%s error_name=%s",
+            tool_name, error_name, exc_info=True,
+        )
 
 _POST_CALL_ACCOUNTING = PostCallAccountingQueue(
     _persist_post_call_accounting,
@@ -8577,9 +8607,34 @@ def _council_build_dispatch_reply(target: str, sender: str, request_event: dict,
     # Task 2 (2026-07-12): bound the broker-visible reply so a verbose/non-compliant
     # worker never floods the leader's chat context. Full text is on disk (A-1) or in
     # the OUTPUT CONTRACT artifact the worker was told to write.
+    # F-B3: the old head-only cut (reply_text[:1500]) dropped the MIDDLE and the
+    # FINAL summary -- the part a leader acts on -- with no recovery pointer when
+    # raw_reply <= 2000 (no A-1 artifact). Now: keep head AND tail (cap_head_tail,
+    # the same house cap as process output) and persist the FULL visible reply to
+    # a worker_output artifact whenever ANY cut happens, so the middle is always
+    # recoverable from disk via the [full_output: ...] pointer.
+    # CR-B3 r2 (audit AUDIT-B3-1): if that artifact write FAILS, the cut must NOT
+    # happen -- a 1940->1499 cut with full_output_path="" left the middle
+    # unrecoverable while ok stayed true. On failure the FULL reply stays in the
+    # response (reply_text + reply_event.text, bounded only by the 2M defensive
+    # event cap) and artifact_write_failed discloses why no pointer exists.
     _reply_cap = 1500
+    _artifact_write_failed = False
     if _council_output_contract_enabled() and len(reply_text) > _reply_cap:
-        reply_text = reply_text[:_reply_cap].rstrip() + " …[reply truncated by broker]"
+        if not full_output_path:
+            try:
+                _art_dir = _HERE / ".council" / "worker_output"
+                _art_dir.mkdir(parents=True, exist_ok=True)
+                _safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{target}_{request_event.get('id', '')}")[:80]
+                _art = _art_dir / f"{time.strftime('%Y%m%d_%H%M%S')}_{_safe}_visible.txt"
+                _art.write_text(reply_text, encoding="utf-8", errors="replace")
+                full_output_path = str(_art)
+            except Exception:
+                full_output_path = ""
+                _artifact_write_failed = True
+        if full_output_path:
+            from orchestrator.core.text_cap import cap_head_tail as _fb3_cap
+            reply_text = _fb3_cap(reply_text, _reply_cap)[0]
     if full_output_path:
         reply_text = f"{reply_text}\n[full_output: {full_output_path}]"
     reply_event = _council_append_event({
@@ -8612,6 +8667,7 @@ def _council_build_dispatch_reply(target: str, sender: str, request_event: dict,
         "session_id": result.get("session_id", ""), "context_turns": result.get("context_turns", 0),
         "raw_preview": result.get("raw_preview", "")[:1200], "error": result.get("error", ""),
         "full_output_path": full_output_path,
+        "artifact_write_failed": _artifact_write_failed,
     }
 
 def _council_usage_log_path() -> Path:
@@ -16976,12 +17032,14 @@ async def _dispatch_tool_call_request(request, transport: str = "api"):
             # would say True -- the live value stays False).
             # error_name arrives via **duplicate (DUPLICATE_RETRY_BLOCKED).
             _merged = {**material, **duplicate}
+            _fc31_persist_schema_reject(tool_name, body, err_name, message, _task_agent_id)
             return _error_response(
                 tool_name, message, 409, cors, body,
                 **_merged,
                 accepted_aliases=_alias_metadata(tool_name),
                 **_task_meta,
             )
+        _fc31_persist_schema_reject(tool_name, body, err_name, message, _task_agent_id)
         return _error_response(
             tool_name, message, 400, cors, body,
             error_name=err_name,
@@ -17047,6 +17105,7 @@ async def _dispatch_tool_call_request(request, transport: str = "api"):
         # Status stays 400 in both cases (the live value).
         _mre_extra = {k: v for k, v in missing_payload.items()
                       if k not in ("ok", "error", "error_name")}
+        _fc31_persist_schema_reject(tool_name, body, missing_payload["error_name"], missing_payload["error"], _task_agent_id)
         return _error_response(
             tool_name, missing_payload["error"], 400, cors, body,
             error_name=missing_payload["error_name"],
@@ -17060,11 +17119,13 @@ async def _dispatch_tool_call_request(request, transport: str = "api"):
         if _pname not in body or (_spec or {}).get("type") != "integer": continue
         _v = body[_pname]
         if isinstance(_v, bool):
+            _fc31_persist_schema_reject(tool_name, body, f"INVALID_{_pname.upper()}", f"{_pname} must be an integer", _task_agent_id)
             return _error_response(tool_name, f"{_pname} must be an integer", 400, cors, body, error_name=f"INVALID_{_pname.upper()}", accepted_fields=sorted(accepted_fields), accepted_aliases=_alias_metadata(tool_name), ca_next_action="retry_with_integer_value")
         if isinstance(_v, int): continue
         if isinstance(_v, str):
             try: body[_pname] = int(_v.strip())
             except ValueError:
+                _fc31_persist_schema_reject(tool_name, body, f"INVALID_{_pname.upper()}", f"{_pname} must be an integer", _task_agent_id)
                 return _error_response(tool_name, f"{_pname} must be an integer", 400, cors, body, error_name=f"INVALID_{_pname.upper()}", accepted_fields=sorted(accepted_fields), accepted_aliases=_alias_metadata(tool_name), ca_next_action="retry_with_integer_value")
 
     # V15 R11 A.1: refresh_project_map removed — it only regenerates `.orchestrator_cache/INDEX.json`

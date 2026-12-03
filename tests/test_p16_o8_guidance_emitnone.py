@@ -191,10 +191,10 @@ def test_funnel_output_passes_leaf_all_named_pairs():
     """E3/R0 gate pinned: REAL _ca_guidance output passes the leaf, 5/5."""
     body = {"project_path": str(_REPO_ROOT), "file_path": "x.txt", "start_line": 1, "end_line": 1, "new_content": "x"}
     cases = [
-        ("write_fix", "Binary file unsupported by write_fix: x.bin", "BINARY_FILE_UNSUPPORTED"),
+        ("write_fix", "Binary file on disk unsupported by write_fix (the existing file is binary; the submitted content was not inspected): x.bin", "BINARY_FILE_UNSUPPORTED"),
         ("write_fix", "start_line 99 out of range (file has 10 lines)", "RANGE_PAST_EOF"),
         ("write_fix", "start_line 0 out of range (file has 10 lines)", "RANGE_OUT_OF_BOUNDS"),
-        ("write_fix_html", "Binary file unsupported by write_fix: x.bin", "BINARY_FILE_UNSUPPORTED"),
+        ("write_fix_html", "Binary file on disk unsupported by write_fix (the existing file is binary; the submitted content was not inspected): x.bin", "BINARY_FILE_UNSUPPORTED"),
         ("write_fix_html", "start_line 99 out of range (file has 10 lines)", "RANGE_PAST_EOF"),
     ]
     for tool, err_text, err_name in cases:

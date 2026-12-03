@@ -246,7 +246,7 @@ class ControlTests(unittest.TestCase):
         self.assertFalse(resp.get("ok"), msg=resp)
         self.assertEqual(resp.get("error_name"), "BINARY_FILE_UNSUPPORTED", msg=resp)
         self.assertEqual(resp.get("error"),
-                         "Binary file unsupported by read_file_range: blob.bin",
+                         "Binary file on disk unsupported by read_file_range (the file already on disk is binary): blob.bin",
                          msg=resp)
 
     def test_t5_ranges_gate(self):

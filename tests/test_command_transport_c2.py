@@ -115,6 +115,69 @@ class CommandTransportC2Tests(unittest.TestCase):
         launched = popen.call_args.args[0]
         launched_s = launched if isinstance(launched, str) else " ".join(str(x) for x in launched)
         self.assertIn("^>", launched_s)
+    def test_fa40_cmd_escape_discloses_operator_escaping(self):
+        # F-A40 (event 3620044): escaping stays (containment) but the result
+        # must disclose it -- a chained command ran with a literal '&&'.
+        fake = FakeProcess(stdout="ok\n", stderr="")
+        with mock.patch.object(code_tools.subprocess, "Popen", return_value=fake) as popen:
+            result = json.loads(asyncio.run(code_tools.run_project_command(
+                str(self.project), "git log -1 && git status", shell_mode="cmd",
+            )))
+        launched = popen.call_args.args[0]
+        launched_s = launched if isinstance(launched, str) else " ".join(str(x) for x in launched)
+        self.assertIn("^&^&", launched_s)
+        self.assertTrue(result.get("cmd_escape_applied"), msg=result)
+        self.assertIn("escaped", result.get("cmd_escape_note", ""))
+
+    def test_fa40_clean_command_has_no_escape_disclosure(self):
+        fake = FakeProcess(stdout="ok\n", stderr="")
+        with mock.patch.object(code_tools.subprocess, "Popen", return_value=fake):
+            result = json.loads(asyncio.run(code_tools.run_project_command(
+                str(self.project), "git status", shell_mode="cmd",
+            )))
+        self.assertTrue(result.get("ok"), msg=result)
+        self.assertNotIn("cmd_escape_applied", result)
+        self.assertNotIn("cmd_escape_note", result)
+
+    def test_fa41_timeout_signature_matches_published_schema_default(self):
+        # F-A41: dispatcher passes only caller-supplied fields (no schema
+        # default injection), so the signature default governs omitted-timeout
+        # calls; it must equal the published schema default.
+        import inspect
+        sig = inspect.signature(code_tools.run_project_command)
+        self.assertEqual(sig.parameters["timeout"].default, 60)
+        schema = next(
+            s for s in code_tools.TOOL_SCHEMAS
+            if (s.get("function") or {}).get("name") == "run_project_command"
+        )
+        published = schema["function"]["parameters"]["properties"]["timeout"]["default"]
+        self.assertEqual(published, 60)
+        self.assertEqual(sig.parameters["timeout"].default, published)
+    def test_fb2_command_timeout_names_configured_cause(self):
+        # F-B2: a timeout must say WHICH budget stopped the run (configured
+        # timeout vs elapsed), not read as a command/code failure.
+        fake = FakeProcess(timeout=True, stdout="partial", stderr="")
+        taskkill = mock.Mock(return_value=mock.Mock(returncode=0, stdout="SUCCESS", stderr=""))
+        with mock.patch.object(code_tools.subprocess, "Popen", return_value=fake), mock.patch.object(code_tools.subprocess, "run", taskkill), mock.patch.object(code_tools.sys, "platform", "win32"):
+            result = json.loads(asyncio.run(code_tools.run_project_command(
+                str(self.project), ["python", "hung.py"], shell_mode="exec", timeout=1)))
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["error_name"], "COMMAND_TIMEOUT")
+        cause = result.get("timeout_cause")
+        self.assertIsInstance(cause, dict)
+        self.assertEqual(cause["configured_timeout_seconds"], 1)
+        self.assertEqual(cause["stopped_by"], "configured_timeout")
+        self.assertIn("timeout=1s", cause["note"])
+        self.assertGreaterEqual(cause["elapsed_seconds"], 0)
+
+    def test_fb2_clean_command_has_no_timeout_cause(self):
+        fake = FakeProcess(stdout="ok\n", stderr="")
+        with mock.patch.object(code_tools.subprocess, "Popen", return_value=fake):
+            result = json.loads(asyncio.run(code_tools.run_project_command(
+                str(self.project), "git status", shell_mode="cmd")))
+        self.assertTrue(result["ok"])
+        self.assertNotIn("timeout_cause", result)
+        self.assertNotIn("error_name", result)
 
     def test_auto_does_not_treat_ps1_argument_as_script_file(self):
         fake = FakeProcess(stdout="runner.ps1\n", stderr="")
