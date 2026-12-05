@@ -256,6 +256,15 @@ class SessionWriter:
         self._current_item = None
         self._stall_count = 0
         self._wedge_count = 0
+        # Batch-keyed one-shot judgement history (internal; no public API change).
+        # _batch_seq increments once per execution-batch stamp; the judged bits
+        # record which batch seq already logged STALLED / wedge FAILED. A seq
+        # counter, not a monotonic timestamp, is the judged key: Windows
+        # monotonic resolution is ~15.6 ms, so two batches stamped close together
+        # could share a timestamp and collide. Reset only at batch end.
+        self._batch_seq = 0
+        self._stalled_judged_batch = None
+        self._failed_judged_batch = None
         if auto_start:
             self.start()
 
@@ -373,11 +382,22 @@ class SessionWriter:
         return batch_since is not None and self._active_batch_since != batch_since
 
     def _mark_failed(self, reason: str, *, wedge: bool = False,
-                     batch_since: float | None = None) -> None:
+                     batch_since: float | None = None,
+                     batch_seq: int | None = None) -> None:
         reason = str(reason or "unknown writer failure")[:500]
         should_log = False
         with self._metrics_lock:
             if self._verdict_is_stale(batch_since):
+                return
+            # R2-M1: recheck batch IDENTITY under the lock (see _mark_stalled).
+            # A verdict snapshotted on an ended batch must not latch onto the
+            # current one even when the two stamps collide. Terminal failures
+            # carry no batch_seq and are never blocked by this guard.
+            if batch_seq is not None and batch_seq != self._batch_seq:
+                return
+            # One wedge FAILED per batch (episode). Terminal failures
+            # (wedge=False) are never blocked by this history.
+            if wedge and batch_seq is not None and self._failed_judged_batch == batch_seq:
                 return
             if wedge and batch_since is not None and (
                 time.monotonic() - max(batch_since, self._last_progress_at) <= self.wedge_seconds
@@ -387,15 +407,29 @@ class SessionWriter:
                 self._failed_reason = reason
                 self._failed_is_wedge = bool(wedge)
                 self._wedge_count += int(wedge)
+                if wedge and batch_seq is not None:
+                    self._failed_judged_batch = batch_seq
                 should_log = True
         if should_log:
             logger.error("SessionWriter FAILED: %s", reason)
 
-    def _mark_stalled(self, reason: str, *, batch_since: float | None = None) -> None:
+    def _mark_stalled(self, reason: str, *, batch_since: float | None = None,
+                      batch_seq: int | None = None) -> None:
         reason = str(reason or "unknown writer stall")[:500]
         should_log = False
         with self._metrics_lock:
             if self._verdict_is_stale(batch_since):
+                return
+            # R2-M1: recheck batch IDENTITY under the lock. Two batches can share
+            # a monotonic stamp (~15.6 ms resolution), so the timestamp guard
+            # alone lets a verdict snapshotted on batch N latch onto batch N+1.
+            # A seq mismatch means the judged batch has ended: refuse the latch.
+            if batch_seq is not None and batch_seq != self._batch_seq:
+                return
+            # One STALLED per batch (episode), not per latch: a batch already
+            # judged STALLED never re-latches, even after progress cleared the
+            # active reason mid-batch. The judged bit resets only at batch end.
+            if batch_seq is not None and self._stalled_judged_batch == batch_seq:
                 return
             if batch_since is not None and (
                 time.monotonic() - max(batch_since, self._last_progress_at) <= self.stall_seconds
@@ -404,6 +438,8 @@ class SessionWriter:
             if not self._stalled_reason:
                 self._stalled_reason = reason
                 self._stall_count += 1
+                if batch_seq is not None:
+                    self._stalled_judged_batch = batch_seq
                 should_log = True
         if should_log:
             logger.warning("SessionWriter STALLED: %s", reason)
@@ -411,6 +447,10 @@ class SessionWriter:
     def _clear_stalled(self) -> None:
         with self._metrics_lock:
             self._stalled_reason = ""
+            # Batch end is the ONLY place the one-shot judgement history resets:
+            # the next batch is a fresh episode and may be judged again.
+            self._stalled_judged_batch = None
+            self._failed_judged_batch = None
             # A commit is direct evidence the wedge verdict was wrong, so retract
             # it. A terminal failure is not retracted -- nothing about finishing
             # one batch says a dead-and-unrestartable writer came back.
@@ -443,10 +483,16 @@ class SessionWriter:
                 if not self._restart_dead_writer():
                     self._mark_failed("writer thread died and restart was unavailable")
                 continue
-            active_since = self._active_batch_since
+            # Snapshot the batch identity (seq), its stamp and the last progress
+            # timestamp TOGETHER under the metrics lock, so a verdict can never
+            # mix one batch's stamp with another batch's progress age.
+            with self._metrics_lock:
+                active_since = self._active_batch_since
+                active_seq = self._batch_seq
+                last_progress = self._last_progress_at
             if not active_since:
                 continue
-            stuck_for = time.monotonic() - max(active_since, self._last_progress_at)
+            stuck_for = time.monotonic() - max(active_since, last_progress)
             if stuck_for > self.wedge_seconds:
                 # A33: the batch is not slow, it is WEDGED. Python cannot kill a
                 # live thread and a second writer would break single-writer
@@ -459,6 +505,7 @@ class SessionWriter:
                     "treating the writer as wedged",
                     wedge=True,
                     batch_since=active_since,
+                    batch_seq=active_seq,
                 )
             elif stuck_for > self.stall_seconds:
                 # Still plausibly just slow: reject NEW durable submits but let
@@ -468,6 +515,7 @@ class SessionWriter:
                     f"writer batch made no observable progress for more than "
                     f"{self.stall_seconds:.2f}s",
                     batch_since=active_since,
+                    batch_seq=active_seq,
                 )
 
     def submit(
@@ -865,12 +913,18 @@ class SessionWriter:
                     if self._queue.empty():
                         self._idle.set()
                     continue
-                self._active_batch_since = time.monotonic()
-                self._current_item = batch[0]
                 try:
                     if conn is None:
                         conn = self._open_connection()
                         self._drain_conn = conn
+                    # M2: stamp the execution batch AFTER connection setup
+                    # succeeds. A slow first connection is setup cost, not a
+                    # stalled batch; stamping before _open_connection let the
+                    # watchdog judge setup silence as a spurious STALLED.
+                    with self._metrics_lock:
+                        self._batch_seq += 1
+                        self._active_batch_since = time.monotonic()
+                    self._current_item = batch[0]
                     healthy = self._process_batch(conn, batch)
                     if not healthy:
                         try:

@@ -106,13 +106,15 @@ def py_exes(root: Path) -> tuple[Path, Path]:
     return py, pyw
 
 
-def append_log(log: Path, line: str) -> None:
+def append_log(log: Path, line: str) -> bool:
+    """Report success only after the current append has flushed and closed."""
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+            written = handle.write(line + "\n")
+        return written == len(line) + 1
     except OSError:
-        pass
+        return False
 
 
 def wipe_pycache(root: Path) -> None:
@@ -147,22 +149,120 @@ def start_probe(log: Path) -> None:
     thread.start()
 
 
+def _boot_log_candidates(root: Path) -> list[Path]:
+    """Per-boot timestamped boot-log locations, primary first.
+
+    A unique filename per boot avoids rotate-in-place WinError 32 when a previous
+    boot's handle is still open. The fallback diagnostic location is used only if
+    the primary cache dir cannot be opened.
+    """
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    name = f"server_boot_{stamp}_{os.getpid()}.log"
+    candidates = [root / ".orchestrator_cache" / name]
+    local = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP")
+    if local:
+        candidates.append(Path(local) / "ToolA_orchestrator_boot" / name)
+    candidates.append(Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+                      / "ToolA_orchestrator_boot" / name)
+    return candidates
+
+
+def open_boot_log(root: Path):
+    """Open the per-boot append log BEFORE spawning the server child.
+
+    Returns (handle, path, marker). If no location can be opened, returns
+    (None, None, marker) and the caller MUST fail before spawn -- never run the
+    child unredirected. ``marker`` records a fallback path for the terminal status.
+    """
+    candidates = _boot_log_candidates(root)
+    marker = ""
+    for index, path in enumerate(candidates):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(path, "a", encoding="utf-8", buffering=1)
+        except OSError:
+            continue
+        if index > 0:
+            marker = f"[boot-log-fallback] {path}"
+        return handle, path, marker
+    return None, None, "[boot-log-unavailable] no diagnostic location could be opened"
+
+
 def launch_server(root: Path, pyw: Path) -> int:
     # Browser navigation is a user UI action, not a server lifecycle side effect.
     # Never let scheduled-task/logon/restart paths open /council. Users can open the
     # stable :8083 URL explicitly; test/CI helpers often use random ports.
     env = dict(os.environ)
     env.pop("ORCHESTRATOR_OPEN_COUNCIL_TAB", None)
+    # P3: redirect the windowless child's stdout/stderr to a per-boot file opened
+    # BEFORE spawn, so a boot that dies before logging setup still leaves a
+    # recoverable traceback. Keep pythonw + CREATE_NO_WINDOW (no DETACHED/BREAKAWAY,
+    # no cmd.exe). If no boot log can be opened, fail BEFORE spawn -- never run the
+    # child unredirected, and never retry a second spawn after a late OSError.
+    handle, boot_path, marker = open_boot_log(root)
+    if handle is None:
+        append_log(root / ".orchestrator_cache" / "high_il_start.log",
+                   f"[FAIL] {marker}; refusing to spawn unredirected")
+        return 1
+    if marker:
+        append_log(root / ".orchestrator_cache" / "high_il_start.log", marker)
+    env["ORCHESTRATOR_BOOT_LOG"] = str(boot_path)
+    env["PYTHONUNBUFFERED"] = "1"
+    # R2-M3: arm faulthandler FROM INTERPRETER STARTUP so a native crash during
+    # an early import (before install_boot_traceback runs) still leaves a stack.
+    # Measured: pythonw + CREATE_NO_WINDOW + PYTHONFAULTHANDLER=1 + stdout=file
+    # -> rc=3 with "Fatal Python error" + correct file:line in the boot log;
+    # without it the same crash leaves 0 bytes. boot_traceback.install later
+    # re-enables faulthandler against the same file handle (idempotent).
+    env["PYTHONFAULTHANDLER"] = "1"
+    operation_id = env.get("ORCHESTRATOR_OPERATION_ID", "")
+    start_ts = datetime.now().isoformat(timespec="seconds")
+    try:
+        handle.write(
+            f"===== boot {start_ts} operation_id={operation_id or '<none>'} "
+            f"launcher_pid={os.getpid()} executable={pyw} =====\n")
+        handle.flush()
+    except OSError:
+        pass
     kwargs: dict = {
         "args": [str(pyw), str(root / "orchestrator_server.py")],
         "cwd": str(root),
         "check": False,
         "env": env,
+        "stdout": handle,
+        "stderr": subprocess.STDOUT,
     }
     if os.name == "nt":
         kwargs["creationflags"] = child_creationflags(0)
         kwargs["startupinfo"] = child_startupinfo()
-    return int(subprocess.run(**kwargs).returncode)
+    rc = None
+    spawn_failed = False
+    try:
+        rc = int(subprocess.run(**kwargs).returncode)
+    except BaseException:
+        spawn_failed = True
+        # Preserve the spawn exception even if diagnostic writes or flushes fail.
+        import traceback
+        try:
+            handle.write("[launcher-spawn-error] " + traceback.format_exc())
+            handle.flush()
+        except BaseException:
+            pass
+        raise
+    finally:
+        end_ts = datetime.now().isoformat(timespec="seconds")
+        try:
+            rc_text = str(rc) if rc is not None else "<spawn failed>"
+            handle.write(f"===== boot end {end_ts} returncode={rc_text} =====\n")
+            handle.flush()
+        except BaseException:
+            pass
+        try:
+            handle.close()
+        except BaseException:
+            if not spawn_failed:
+                raise
+    return rc
 
 
 def run_orchestrator() -> int:
@@ -182,6 +282,7 @@ def run_orchestrator() -> int:
     append_log(log, "[3] launch scheduler-owned pythonw orchestrator_server.py")
     start_probe(log)
     server_rc = launch_server(root, pyw)
+    append_log(log, f"[4] server boot log: {os.environ.get('ORCHESTRATOR_BOOT_LOG', '<unavailable>')}")
     append_log(log, f"[5] scheduler-owned server exited rc={server_rc}")
     return server_rc
 
@@ -211,9 +312,23 @@ def run_force() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if "--force" in args:
-        return run_force()
-    return run_orchestrator()
+    # P3: a launcher exception must be recoverable too, not a silent windowless
+    # death. Record it to the launcher log and re-raise so the exit code stays non-zero.
+    try:
+        if "--force" in args:
+            return run_force()
+        return run_orchestrator()
+    except BaseException:
+        import traceback
+        text = "[FATAL] launcher exception:\n" + traceback.format_exc()
+        # File metadata can belong to an older run. Only a successful append
+        # of THIS traceback (including close/flush) may suppress fallback.
+        primary = root_dir() / ".orchestrator_cache" / "high_il_start.log"
+        if not append_log(primary, text):
+            for cand in _boot_log_candidates(root_dir()):
+                if append_log(cand, text):
+                    break
+        raise
 
 
 if __name__ == "__main__":
