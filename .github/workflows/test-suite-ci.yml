@@ -40,6 +40,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Create venv312 for pythonw tests
+        run: python -m venv venv312
+        shell: pwsh
+
       - name: Install runtime dependencies
         run: |
           python -m pip install --upgrade pip
