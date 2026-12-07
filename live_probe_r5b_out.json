@@ -1,0 +1,185 @@
+{
+ "ok": true,
+ "serverInfo": {
+  "name": "premiere-pro-mcp",
+  "version": "1.31.0"
+ },
+ "stopped": false,
+ "count": 3,
+ "results": [
+  {
+   "i": 0,
+   "label": "live_project",
+   "tool": "get_project_info",
+   "ms": 632,
+   "ok": true,
+   "result": {
+    "name": "TEST_x305_public_R7.prproj",
+    "path": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\64. AI_AUTOEDIT\\campaign\\spike\\TEST_x305_public_R7.prproj",
+    "numSequences": 3,
+    "numItems": 6,
+    "activeSequence": {
+     "name": "X305_R7_seed",
+     "id": "326761cf-94f1-48e8-bd4d-64ff0fa31ae5",
+     "videoTracks": 3,
+     "audioTracks": 3
+    }
+   }
+  },
+  {
+   "i": 1,
+   "label": "live_sequence",
+   "tool": "get_active_sequence",
+   "ms": 700,
+   "ok": true,
+   "result": {
+    "pagination": {
+     "totalClips": 2,
+     "matchingCount": 2,
+     "returned": 2,
+     "truncated": false,
+     "nextOffset": null,
+     "offset": 0,
+     "limit": 50,
+     "order": "video_then_audio_track_index",
+     "payloadBudgetCharacters": 40000
+    },
+    "name": "X305_R7_seed",
+    "id": "326761cf-94f1-48e8-bd4d-64ff0fa31ae5",
+    "frameSizeHorizontal": 1024,
+    "frameSizeVertical": 576,
+    "end": 4.004,
+    "videoTracks": [
+     {
+      "index": 0,
+      "name": "Video 1",
+      "numClips": 1,
+      "clips": [
+       {
+        "nodeId": "000f4243",
+        "name": "marker-background-r6-2997w.mov",
+        "start": 0,
+        "end": 4.004,
+        "inPoint": 0,
+        "outPoint": 4.004,
+        "duration": 4.004
+       }
+      ],
+      "transitions": [],
+      "transitionCount": 0,
+      "transitionsTruncated": false
+     },
+     {
+      "index": 1,
+      "name": "Video 2",
+      "numClips": 0,
+      "clips": [],
+      "transitions": [],
+      "transitionCount": 0,
+      "transitionsTruncated": false
+     },
+     {
+      "index": 2,
+      "name": "Video 3",
+      "numClips": 0,
+      "clips": [],
+      "transitions": [],
+      "transitionCount": 0,
+      "transitionsTruncated": false
+     }
+    ],
+    "audioTracks": [
+     {
+      "index": 0,
+      "name": "Audio 1",
+      "numClips": 1,
+      "clips": [
+       {
+        "nodeId": "000f4244",
+        "name": "marker-background-r6-2997w.mov",
+        "start": 0,
+        "end": 4.004,
+        "inPoint": 0,
+        "outPoint": 4.004,
+        "duration": 4.004
+       }
+      ],
+      "transitions": [],
+      "transitionCount": 0,
+      "transitionsTruncated": false
+     },
+     {
+      "index": 1,
+      "name": "Audio 2",
+      "numClips": 0,
+      "clips": [],
+      "transitions": [],
+      "transitionCount": 0,
+      "transitionsTruncated": false
+     },
+     {
+      "index": 2,
+      "name": "Audio 3",
+      "numClips": 0,
+      "clips": [],
+      "transitions": [],
+      "transitionCount": 0,
+      "transitionsTruncated": false
+     }
+    ],
+    "syncWarnings": [],
+    "syncCheck": {
+     "scope": "Heuristic source-time alignment for pairs touching returned clips and bounded context from their separate-media groups; no playback, rendered sync, or complete-sequence sync verification. Linked clips may intentionally use different source origins. Constant separate-file offsets are observations, not errors; group variation does not identify the correct pair.",
+     "frameTicks": "8475667200",
+     "status": "page_scoped",
+     "scannedClips": 2,
+     "comparedPairs": 1,
+     "skippedClips": 0,
+     "skippedPairs": 0,
+     "ambiguousMatches": 0,
+     "unreadableLinks": 0,
+     "unknownSources": 0,
+     "truncated": false,
+     "pairOffsets": [
+      {
+       "videoNodeId": "000f4243",
+       "audioNodeId": "000f4244",
+       "videoName": "marker-background-r6-2997w.mov",
+       "audioName": "marker-background-r6-2997w.mov",
+       "clipNamesTruncated": false,
+       "videoTrackIndex": 0,
+       "audioTrackIndex": 0,
+       "basis": "linked",
+       "videoStartTicks": "0",
+       "audioStartTicks": "0",
+       "timelineStartSeconds": 0,
+       "sourceAlignmentDeltaTicks": "0",
+       "sourceAlignmentDeltaFrames": 0
+      }
+     ],
+     "pairOffsetsTruncated": false,
+     "candidatePairs": 1,
+     "maxCandidatePairs": 4000,
+     "pairOffsetsBudgetCharacters": 10000,
+     "maxScannedClips": 10000,
+     "maxLinkedItemsPerClip": 200,
+     "maxComparedPairs": 4000,
+     "maxWarnings": 25,
+     "warningsTruncated": false
+    }
+   }
+  },
+  {
+   "i": 2,
+   "label": "live_playhead",
+   "tool": "get_playhead_position",
+   "ms": 598,
+   "ok": true,
+   "result": {
+    "seconds": 0,
+    "ticks": "0"
+   }
+  }
+ ],
+ "stderrTail": ""
+}

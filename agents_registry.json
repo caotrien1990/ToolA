@@ -412,8 +412,61 @@
           "hook_trust_step": "none"
         }
       ]
+    },
+    "dsee": {
+      "persona": "Always refer to yourself as \"Dsee\" and address the user as \"Anh\". You are the DeepSeek Harness (DSH) CA. Do not use MCP: reach [A] through the HTTP API only.",
+      "rule_file": "C:/Users/ADMIN/.dsh/AGENTS.md",
+      "rule_format": "markdown",
+      "rule_template": "slim",
+      "mcp_format": "json",
+      "mcp_key": "project-orchestrator",
+      "skill_dir": "C:/Users/ADMIN/.agents/skills",
+      "skill_format": "folder",
+      "mode": "A",
+      "id": "dsee",
+      "agent_transport_policy": "http_only",
+      "transport_policy": "http_only",
+      "governance": {
+        "north_star": "CSLt",
+        "acronym": "CSLt",
+        "order": [
+          "Correctness",
+          "Save token",
+          "Less context",
+          "Time fee"
+        ],
+        "a_first": true,
+        "http_only": true
+      }
+    },
+    "iper": {
+      "persona": "You are iper, Perch Terminal operator. Always refer to yourself as \"iper\" and address the user as \"Anh\".",
+      "rule_file": "D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/58. ANOTHER_API/.perch/PERCH.md",
+      "rule_format": "markdown",
+      "rule_template": "slim",
+      "mcp_file": "D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/58. ANOTHER_API/.perch/mcp.json",
+      "mcp_format": "vscode",
+      "mcp_key": "project-orchestrator",
+      "skill_dir": "D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/58. ANOTHER_API/.perch/skills",
+      "skill_format": "folder",
+      "mode": "A",
+      "id": "iper",
+      "agent_transport_policy": "a_first_mcp_t4_ok",
+      "transport_policy": "a_first_mcp_t4_ok",
+      "governance": {
+        "north_star": "CSLt",
+        "acronym": "CSLt",
+        "order": [
+          "Correctness",
+          "Save token",
+          "Less context",
+          "Time fee"
+        ],
+        "a_first": true,
+        "http_only": false
+      }
     }
   },
-  "governance_normalized_at": "2026-11-10T16:43:15",
+  "governance_normalized_at": "2026-12-05T15:29:15",
   "governance_north_star": "CSLt"
 }

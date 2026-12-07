@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from .store import _SESSIONS_DB, _log_session_event, _project_cache_dir
 
 _ORCHESTRATOR_ROOT = Path(__file__).parents[2]
 _LOG_FILE_LOCK = threading.RLock()
+_LOG = logging.getLogger(__name__)
 
 
 def _usage_log_path() -> Path:
@@ -165,7 +168,9 @@ def _cf09_append_record(log_path: Path, line: str) -> bool:
             f.flush()
             os.fsync(f.fileno())
         return True
-    except Exception:
+    except Exception as exc:
+        _LOG.warning("Log append failed: file=%s type=%s errno=%s winerror=%s",
+                     log_path.name, type(exc).__name__, getattr(exc, "errno", None), getattr(exc, "winerror", None))
         return False
 
 
@@ -416,7 +421,16 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(str(tmp), str(path))
+        # Windows readers can briefly deny delete sharing. Retry only the rename:
+        # the temporary file is already complete and must be published just once.
+        for delay in (0.02, 0.04, 0.08, 0.16, None):
+            try:
+                os.replace(str(tmp), str(path))
+                break
+            except OSError as exc:
+                if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                time.sleep(delay)
     except Exception:
         try:
             tmp.unlink()
@@ -460,7 +474,9 @@ def _log_to_file(log_path: Path, entry: dict, max_entries: int = 500) -> bool:
                 lines = lines[-max_entries:]
             _atomic_write_text(log_path, "\n".join(lines) + "\n", encoding="utf-8")
         return True
-    except Exception:
+    except Exception as exc:
+        _LOG.warning("Log write failed: file=%s type=%s errno=%s winerror=%s",
+                     log_path.name, type(exc).__name__, getattr(exc, "errno", None), getattr(exc, "winerror", None))
         return False
 
 

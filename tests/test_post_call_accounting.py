@@ -298,6 +298,23 @@ class TestSessionLogWrapperForwarding(unittest.TestCase):
         self.assertNotIn("not_a_stored_key", out)
 
 
+class TestUsageLogPublication(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Windows readers can deny delete sharing')
+    def test_short_reader_does_not_drop_a_usage_record(self):
+        from orchestrator.session import logs
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'usage.jsonl'
+            with mock.patch.object(logs, '_phase1_cf9_enabled', return_value=False):
+                self.assertTrue(logs._log_to_file(path, {'n': 1}))
+                with path.open('rb') as reader:
+                    # Release the real Windows handle on the first retry.
+                    with mock.patch.object(logs.time, 'sleep', side_effect=lambda _: reader.close()) as retry:
+                        self.assertTrue(logs._log_to_file(path, {'n': 2}))
+                    self.assertEqual(retry.call_count, 1)
+                self.assertEqual([json.loads(row)['n'] for row in path.read_text().splitlines()], [1, 2])
+
+
 class TestPostCallAccountingQueue(unittest.TestCase):
     def test_sink_failure_isolated_and_fifo_continues(self):
         seen = []

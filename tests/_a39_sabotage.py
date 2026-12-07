@@ -105,7 +105,7 @@ def run_tests() -> bool:
     proc = subprocess.run(
         [str(PY), "-m", "pytest", TEST, "-q", "--no-header"],
         cwd=str(ROOT), capture_output=True, text=True,
-    )
+    stdin=subprocess.DEVNULL)
     return proc.returncode == 0
 
 

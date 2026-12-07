@@ -117,6 +117,26 @@ function gateCall(event) {
   return { gate: READ_GATE, payload: { tool_name: name, tool_input: ti, cwd, session_id } };
 }
 
+// CMU model attestation emitter. ONE JSON envelope per session on stdout:
+//   {"type":"result","session_id":<native sessionID>,"provider":<native providerID>,"model":<native modelID>}
+// Identity comes ONLY from the host-provided hook payload (native resolved model),
+// never from argv/config. Dedup per session so multi-turn runs emit exactly once.
+// CMU H1: a DIFFERENT native identity for the same session is itself conflict
+// evidence -- emit the second envelope so the broker's attestation conflict gate
+// rejects (fail closed). Swallowing it left the first envelope attesting exact.
+const _attestedSessions = new Map();
+function emitAttestation(sessionID, model) {
+  const sid = String(sessionID || "");
+  const provider = String((model && model.providerID) || "");
+  const modelID = String((model && (model.modelID || model.id)) || "");
+  if (!sid || !provider || !modelID) return;
+  const key = provider + "/" + modelID;
+  const prior = _attestedSessions.get(sid);
+  if (prior === key) return;            // already emitted for this session
+  _attestedSessions.set(sid, key);
+  process.stdout.write(JSON.stringify({ type: "result", session_id: sid, provider, model: modelID }) + "\n");
+}
+
 module.exports = {
   id: "toola-gates",
   async setup(ctx) {
@@ -150,6 +170,18 @@ module.exports = {
     } catch (e) {
       await log("warn", "toola-gates: prompt hook unavailable (" + (e && e.message) + "); break-glass degraded, tool gates active");
     }
+    // CMU attestation on desktop cli 2.x: session.hook("generate") carries the
+    // resolved model ref. Best-effort: a build without this domain keeps gates.
+    try {
+      await ctx.session.hook("generate", (event) => {
+        try {
+          const ref = (event && event.model && event.model.ref) || (event && event.model) || {};
+          emitAttestation(event && (event.sessionID || event.sessionId), { providerID: ref.providerID, modelID: ref.id || ref.modelID });
+        } catch (e) { /* never break the stream */ }
+      });
+    } catch (e) {
+      await log("warn", "toola-gates: generate hook unavailable (" + (e && e.message) + "); desktop attestation degraded, npm chat hooks active");
+    }
     await log("info", "toola-gates V2 ready: gates enforced via " + READ_GATE + " / " + WRITE_GATE);
   },
 
@@ -173,6 +205,11 @@ module.exports = {
       // in output.parts (text parts), not event.prompt.text. A shape mismatch
       // must never break tool enforcement, so errors here are swallowed.
       "chat.message": async (inp, out) => {
+        // CMU attestation: ONE result envelope per session, from the NATIVE
+        // resolved identity the host hands this hook (inp.model), never from
+        // argv/config self-claim. stdout of `opencode run --format json` is the
+        // broker's raw channel; the broker binds by session_id.
+        try { emitAttestation(inp && inp.sessionID, inp && inp.model); } catch (e) { /* never break the stream */ }
         try {
           const parts = (out && out.parts) || [];
           const prompt = parts.filter((p) => p && p.type === "text" && typeof p.text === "string").map((p) => p.text).join(" ").trim();
@@ -186,6 +223,14 @@ module.exports = {
           }
           if (msg && Array.isArray(out.parts)) out.parts.push({ type: "text", text: msg });
         } catch (e) { /* best-effort break-glass; tool enforcement unaffected */ }
+      },
+      // chat.params carries the REQUIRED model object (Model.providerID + Model.id)
+      // even on builds where chat.message.model is absent — same dedup per session.
+      "chat.params": async (inp, out) => {
+        try {
+          const m = inp && inp.model;
+          emitAttestation(inp && inp.sessionID, m && { providerID: m.providerID, modelID: m.id || m.modelID });
+        } catch (e) { /* never break the stream */ }
       },
     };
   },

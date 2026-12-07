@@ -134,8 +134,8 @@ def make_fixture() -> Path:
         encoding="utf-8",
     )
     try:
-        subprocess.run(["git", "init"], cwd=base, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["git", "add", "."], cwd=base, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "init"], cwd=base, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        subprocess.run(["git", "add", "."], cwd=base, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     except Exception:
         pass
     return base

@@ -179,6 +179,10 @@ def iso(ts):
     try: return datetime.fromtimestamp(float(ts)).strftime("%H:%M:%S")
     except Exception: return None
 
+def _valid_probe_elapsed(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
 
 def _level_reason(name, out):
     rules = []
@@ -188,11 +192,13 @@ def _level_reason(name, out):
         q = out.get("queue_depth")
         if q is not None and q > 10:
             rules.append(("warn", "queue_depth >10"))
-        p = out.get("p95_ms")
-        if p is not None and p > 2000:
-            rules.append(("warn", "p95_ms >2000"))
+        probe = out.get("health_probe_ms")
+        if _valid_probe_elapsed(probe) and probe > 2000:
+            rules.append(("warn", "health probe >2000ms"))
+        elif out.get("health_probe_status") == "unavailable":
+            rules.append(("unknown", "health probe unavailable"))
         if out.get("ready") is None:
-            rules.append(("unknown", "ready thiếu"))
+            rules.append(("unknown", "ready thi?u"))
     else:
         st = out.get("status")
         sr = out.get("semantic_ready")
@@ -203,9 +209,9 @@ def _level_reason(name, out):
         if st == "degraded":
             rules.append(("warn", "status degraded"))
         if sr is None:
-            rules.append(("unknown", "semantic_ready thiếu"))
+            rules.append(("unknown", "semantic_ready thi?u"))
         if st is None or st not in ("ok", "healthy", "degraded", "error", "down"):
-            rules.append(("unknown", "status không nhận dạng được: %s" % (st,)))
+            rules.append(("unknown", "status kh?ng nh?n d?ng du?c: %s" % (st,)))
     if rules:
         level = rules[0][0]
         reason = "; ".join(r for (lv, r) in rules if lv == level)
@@ -271,6 +277,20 @@ def _toola_extra(h):
     d = {"pid": h.get("pid"), "generation": h.get("generation"), "uptime_s": h.get("uptime_s"),
          "p95_ms": h.get("p95_ms"), "queue_depth": h.get("queue_depth"), "executor_active": h.get("executor_active_total"),
          "accounting_in_flight": h.get("accounting_in_flight"), "ready": h.get("ready")}
+    probe = h.get("_health_probe")
+    elapsed = probe.get("elapsed_ms") if isinstance(probe, dict) else None
+    measured_at = probe.get("measured_at") if isinstance(probe, dict) else None
+    if isinstance(probe, dict) and probe.get("status") == "available" and _valid_probe_elapsed(elapsed):
+        age = time.time() - measured_at if isinstance(measured_at, (int, float)) and not isinstance(measured_at, bool) else None
+        if age is not None and math.isfinite(age) and age >= 0:
+            d.update(health_probe_ms=elapsed, health_probe_measured_at=measured_at,
+                     health_probe_age_s=age, health_probe_status="available")
+        else:
+            d.update(health_probe_status="unavailable", health_probe_error="invalid probe age")
+    else:
+        d["health_probe_status"] = "unavailable"
+        if isinstance(probe, dict) and probe.get("error"):
+            d["health_probe_error"] = probe["error"]
     rc = h.get("restart_controller")
     if rc is not None:
         d["restart_controller"] = rc
@@ -317,13 +337,22 @@ def _decode_b64_text(s):
     return s
 
 
+def _audit_object(raw):
+    """Only the audit envelope has a mapping contract. Its result can be any JSON value."""
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def _event_tgt(body, rich):
     """V47 (C16-06, R16): MOT helper _tgt cho feed/pending/history — cung event
     hien cung dich tren moi be mat. Thu tu uu tien GIU NGUYEN cua feed cu
     (file_path > path > query > project_path); rr.target cua events chi la
     fallback khi body khong co truong nao (history tung uu tien target truoc
     -> lech 236/240 id). Cat 64 ky tu nhu cu."""
-    _b = body or {}
+    _b = body if isinstance(body, dict) else {}
     v = _b.get("file_path") or _b.get("path") or _b.get("query") or _b.get("project_path") or ""
     if not v and rich:
         v = rich.get("target") or ""
@@ -421,7 +450,7 @@ class _MonitorStore:
         self.sequence_times = {}
         self.previous = {"feed": {}}
         self.detail_cache = {}
-        self.snapshot = {"data": self._empty_shape()}
+        self.snapshot = {"data": self._empty_shape(), "errors": self.error_state, "journal": {}, "times": {}}
 
     def rows(self, db, sql, args=()):
         try:
@@ -447,20 +476,45 @@ class _MonitorStore:
                 connection.close()
             return [{"_error": str(exc)[:140]}]
 
+    def query_rows(self, db, sql, args):
+        rows = self.rows(db, sql, args)
+        if rows and "_error" in rows[0]:
+            raise sqlite3.DatabaseError(rows[0]["_error"])
+        return rows
+
     def close(self):
         for connection in self.connections.values():
             connection.close()
         self.connections.clear()
 
-    def get_json(self, url):
+    def get_json(self, url, *, measure_probe=False):
+        started = time.monotonic() if measure_probe else None
+
+        def unavailable(error):
+            out = {"_down": True, "_err": error}
+            if measure_probe:
+                out["_health_probe"] = {"status": "unavailable", "error": error, "measured_at": time.time()}
+            return out
+
         try:
             with self.opener.open(url, timeout=1.5) as response:
                 value = json.load(response)
-            if isinstance(value, dict):
-                return value
-            return {"_down": True, "_err": "invalid response"}
+            if not isinstance(value, dict):
+                return unavailable("invalid response")
+            if measure_probe:
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                measured_at = time.time()
+                if _valid_probe_elapsed(elapsed_ms):
+                    value = dict(value)
+                    value["_health_probe"] = {"status": "available", "elapsed_ms": elapsed_ms,
+                                              "measured_at": measured_at}
+                else:
+                    value = dict(value)
+                    value["_health_probe"] = {"status": "unavailable", "error": "invalid elapsed",
+                                              "measured_at": measured_at}
+            return value
         except (OSError, ValueError) as exc:
-            return {"_down": True, "_err": type(exc).__name__}
+            return unavailable(type(exc).__name__)
 
     def tick(self, sections=SECTIONS):
         first_error = None
@@ -519,14 +573,13 @@ class _MonitorStore:
         snapshot = self.build_snapshot()
         self._record_journal(snapshot)
         # Publish data and health metadata together; readers never see a partial tick.
-        self.snapshot = {"data": snapshot, "last_error": self.poller_errors["last_error"]}
+        self.snapshot = {"data": snapshot, "last_error": self.poller_errors["last_error"],
+                         "errors": self.error_state, "journal": self.journal.copy(), "times": self.sequence_times.copy()}
 
     def dispatch(self, path, params):
         status = 200
         query = dict(params)
         if path == "activity":
-            # Refresh due feed data on the first request after the idle interval.
-            self.tick(("events", "sessions"))
             payload = self._activity_payload({key: value for key, value in params if value})
         elif path == "health":
             payload = self._health_payload()
@@ -681,11 +734,15 @@ class _MonitorStore:
     def services(self):
         now = time.time()
         if now - self.health_cache["t"] > 2:
-            self.health_cache["a"] = self.get_json(self.toola_health); self.health_cache["q"] = self.get_json(self.toolq_health); self.health_cache["t"] = now
+            self.health_cache["a"] = self.get_json(self.toola_health, measure_probe=True)
+            self.health_cache["q"] = self.get_json(self.toolq_health)
+            self.health_cache["t"] = now
         a = self.health_cache["a"] or {}; q = self.health_cache["q"] or {}
-        self.schema["services"] = self._health_warnings(a, q)
+        a_public = {k: v for k, v in a.items() if k != "_health_probe"}
+        q_public = {k: v for k, v in q.items() if k != "_health_probe"}
+        self.schema["services"] = self._health_warnings(a_public, q_public)
         def svc(name, h, extra):
-            if h.get("_down"): return {"name": name, "up": False, "level": "crit", "reason": "health không trả lời"}
+            if h.get("_down"): return {"name": name, "up": False, "level": "crit", "reason": "health kh?ng tr? l?i"}
             out = {"name": name, "up": True}; out.update(extra(h))
             out["level"], out["reason"] = _level_reason(name, out)
             out["missing_fields"] = _missing_fields(name, out)
@@ -725,9 +782,9 @@ class _MonitorStore:
                 if "_error" in r:
                     return None, _err("_error", r["_error"])
             for r in rs:
-                try: p = json.loads(r["payload_json"])
-                except Exception: continue
-                res = p.get("result") or {}
+                p = _audit_object(r["payload_json"])
+                raw_result = p.get("result")
+                res = raw_result if isinstance(raw_result, dict) else {}
                 # v20 (2026-11-19 Anh lenh): decode base64 stdout/stderr TRUOC tail/trim (UI_AUDIT #7/#8).
                 # stdout ToolA thuong la base64 cua text UTF-8; cat 400 ky tu cuoi chuoi base64
                 # thi UI (V49) khong decode duoc -> preview rac. Copy res, khong dong payload goc.
@@ -744,8 +801,8 @@ class _MonitorStore:
                 ev.append({"id": str(r["audit_id"]), "state": r["state"], "ts": iso(r["created_at"]), "epoch": r["created_at"],
                     "tool": p.get("tool_name"), "session": str(p.get("session_id") or ""),
                     "agent": res.get("_task_agent_id") or "unknown", "status": p.get("status"), "dur_ms": p.get("duration_ms"),
-                    "err": (p.get("error_msg") or "")[:160], "tgt": _tgt or None,
-                    "body": trim(_b), "result": trim(res), "out": _tail or None})
+                    "err": str(p.get("error_msg") or "")[:160], "tgt": _tgt or None,
+                    "body": trim(_b), "result": trim(res if isinstance(raw_result, dict) else raw_result), "out": _tail or None})
         ev.sort(key=lambda x: -(x.get("epoch") or 0))
         for i, e in enumerate(ev):
             if i >= 40:
@@ -758,16 +815,15 @@ class _MonitorStore:
                 return None, _err("_error", r["_error"])
         plist = []
         for r in prs:
-            try: p = json.loads(r["payload_json"])
-            except Exception: continue
-            res = p.get("result") or {}
+            p = _audit_object(r["payload_json"])
+            res = p["result"] if isinstance(p.get("result"), dict) else {}
             self._schema_note(r["audit_id"], p)
             _b = p.get("body") or {}
             _tgt = _event_tgt(_b, None)  # V47: helper chung
             plist.append({"id": str(r["audit_id"]), "state": r["state"], "ts": iso(r["created_at"]), "epoch": r["created_at"],
                 "tool": p.get("tool_name"), "session": str(p.get("session_id") or ""),
                 "agent": res.get("_task_agent_id") or "unknown", "status": p.get("status"), "dur_ms": p.get("duration_ms"),
-                "err": (p.get("error_msg") or "")[:160], "tgt": _tgt or None})
+                "err": str(p.get("error_msg") or "")[:160], "tgt": _tgt or None})
         ars = self.rows(self.audit_db, "SELECT COUNT(*), MIN(created_at) FROM durable_audit_outbox WHERE state=?", ("pending",))
         for r in ars:
             if "_error" in r:
@@ -984,7 +1040,7 @@ class _MonitorStore:
                 "poller_errors": dict(self.poller_errors), "build_counter": {n: 0 for n in SECTIONS}}
 
 
-    def _resolve_cursor(self, params, snap):
+    def _resolve_cursor(self, params, snap, journal):
         boot = params.get("boot_id")
         if boot is not None and boot != self.boot_id:
             return "gap", None
@@ -997,8 +1053,8 @@ class _MonitorStore:
             cur = snap.get("snapshot_seq") or 0
             if seq > cur:
                 return "gap", None
-            if self.journal:
-                start = min(self.journal)
+            if journal:
+                start = min(journal)
                 if seq < start:
                     return "gap", None
             return "delta", seq
@@ -1007,14 +1063,12 @@ class _MonitorStore:
 
     def _activity_payload(self, params=None):
         params = params or {}
-        d = self.snapshot.get("data") or self._empty_shape()
-        err = {"section_error": dict(self.error_state["section_error"]),
-               "build_counter": dict(self.error_state["build_counter"]),
-               "poller_errors": dict(self.error_state["poller_errors"]),
-               "toolq_part_errors": dict(self.error_state.get("toolq_part_errors") or {})}
+        published = self.snapshot
+        d = published["data"]
+        err = published["errors"]
         tq_built = dict(d.get("toolq_parts") or {})
         out = dict(d)
-        out["registered_agents"] = self.registered_agents()
+        out.setdefault("registered_agents", [])
         now = time.time()
         built = d.get("built_at_epoch")
         out["snapshot_age_s"] = (now - built) if built is not None else None
@@ -1054,15 +1108,15 @@ class _MonitorStore:
             out["events"] = []
         out["delta"] = False
         out["truncated"] = False
-        mode, dseq = self._resolve_cursor(params, d)
+        mode, dseq = self._resolve_cursor(params, d, published["journal"])
         if mode == "gap":
             out["truncated"] = True
         elif mode == "delta":
-            client_time = self.sequence_times.get(dseq)
+            client_time = published["times"].get(dseq)
             delta_events = []
             cur_seq = d.get("snapshot_seq") or 0
             for s in range(dseq + 1, cur_seq + 1):
-                delta_events.extend(self.journal.get(s) or [])
+                delta_events.extend(published["journal"].get(s) or [])
             delta = {"delta": True, "boot_id": self.boot_id, "snapshot_seq": d.get("snapshot_seq") or 0, "since_seq": dseq, "truncated": False, "events": delta_events, "now": out.get("now"), "built_at_epoch": d.get("built_at_epoch"), "snapshot_age_s": out.get("snapshot_age_s"), "section_age_s": out.get("section_age_s"), "section_state": out.get("section_state"), "section_errors": out.get("section_errors"), "section_built_at": d.get("section_built_at") or {}, "toolq_parts": out.get("toolq_parts"), "sources": d.get("sources") or {}, "pending_count": d.get("pending_count"), "pending_oldest": d.get("pending_oldest")}
             for n in ("services", "sessions", "writes"):
                 b = (d.get("section_built_at") or {}).get(n)
@@ -1094,6 +1148,7 @@ class _MonitorStore:
                 "snapshot_seq": self.sequence, "built_at_epoch": (now_ep if has_data else None),
                 "section_built_at": {n: slots[n]["built_at"] for n in SECTIONS},
                 "toolq_parts": {p: (tqp.get(p) or {}).get("built_at") for p in ("retrievals", "distill_runs")},
+                "registered_agents": self.registered_agents(),
                 "services": slots["services"]["data"], "events": slots["events"]["data"],
                 "sessions": slots["sessions"]["data"], "writes": slots["writes"]["data"],
                 "toolq": slots["toolq"]["data"], "sources": self._build_sources(slots), "pending": list(self.pending["list"]), "pending_count": self.pending["count"], "pending_oldest": self.pending["oldest"]}
@@ -1187,7 +1242,7 @@ class _MonitorStore:
         # v19b: dung covering index (state, created_at, audit_id) -> 1500 dong trong 0.013s
         # thay vi full-scan 800k dong (treo >40s). Chi tai payload cho dong thuc su tra ve.
         cand = []
-        err = None
+        scan_limit = lim * 3
         cur_sql = ""
         cur_args = []
         if bef is not None:
@@ -1198,17 +1253,14 @@ class _MonitorStore:
                 cur_sql = " AND created_at<?"
                 cur_args = [bef]
         for st in ("applied", "pending"):
-            rs = self.rows(self.audit_db, "SELECT audit_id, state, created_at FROM durable_audit_outbox "
+            rs = self.query_rows(self.audit_db, "SELECT audit_id, state, created_at FROM durable_audit_outbox "
                                   "WHERE state=? AND created_at>=? AND created_at<=?" + cur_sql + " "
-                                  "ORDER BY created_at DESC, audit_id DESC LIMIT " + str(lim * 3), tuple([st, f, t] + cur_args))
-            for r in rs:
-                if "_error" in r:
-                    err = r["_error"]
-                    continue
-                cand.append(r)
+                                  "ORDER BY created_at DESC, audit_id DESC LIMIT " + str(scan_limit + 1), tuple([st, f, t] + cur_args))
+            cand.extend(rs)
         cand.sort(key=lambda x: str(x.get("audit_id") or ""), reverse=True)
         cand.sort(key=lambda x: -(x.get("created_at") or 0))  # v25: (epoch DESC, aid DESC) khop SQL + cursor
-        cand = cand[:lim * 3]
+        unscanned = len(cand) > scan_limit
+        cand = cand[:scan_limit]
         picked = []
         pay_cache = {}
         for i in range(0, len(cand), 200):
@@ -1220,32 +1272,19 @@ class _MonitorStore:
             sql = ("SELECT audit_id, agent_id, tool_name, outcome, error_name, target, range_label, status, duration_ms, session_id "
                    "FROM events WHERE audit_id IN (" + ph + ")")
             args = list(ids)
-            if agent:
-                if str(agent) == "unknown":
-                    sql += " AND (agent_id IS NULL OR agent_id='')"
-                else:
-                    sql += " AND agent_id=?"; args.append(str(agent))
+            if agent and str(agent) != "unknown":
+                sql += " AND agent_id=?"
+                args.append(str(agent))
             if tool:
                 sql += " AND tool_name=?"; args.append(str(tool))
-            try:
-                rs = self.rows(self.sessions_db, sql, tuple(args))
-                for r in rs:
-                    if "_error" in r:
-                        continue
-                    rich[str(r["audit_id"])] = r
-            except Exception:
-                pass
+            for row in self.query_rows(self.sessions_db, sql, tuple(args)):
+                rich[str(row["audit_id"])] = row
             # V44: q can payload (err/out/result nam trong payload_json) — tai theo
             # chunk va cache lai cho khau lap dong ben duoi (khong query trung).
-            if q:
-                try:
-                    prs = self.rows(self.audit_db, "SELECT audit_id, payload_json FROM durable_audit_outbox WHERE audit_id IN (" + ph + ")", tuple(ids))
-                    for r in prs:
-                        if "_error" in r:
-                            continue
-                        pay_cache[str(r["audit_id"])] = r.get("payload_json")
-                except Exception:
-                    pass
+            if q or agent == "unknown":
+                prs = self.query_rows(self.audit_db, "SELECT audit_id, payload_json FROM durable_audit_outbox WHERE audit_id IN (" + ph + ")", tuple(ids))
+                for row in prs:
+                    pay_cache[str(row["audit_id"])] = row.get("payload_json")
             for c in chunk:
                 aid = str(c["audit_id"])
                 rr = rich.get(aid) or {}
@@ -1253,17 +1292,16 @@ class _MonitorStore:
                 # van bi loc khi agent/tool set; 'unknown' = agent_id rong/NULL).
                 if agent:
                     if str(agent) == "unknown":
-                        if str(rr.get("agent_id") or "") != "":
+                        audit_result = _audit_object(pay_cache.get(aid)).get("result")
+                        fallback = audit_result.get("_task_agent_id") if isinstance(audit_result, dict) else None
+                        if (rr.get("agent_id") or fallback or "unknown") != "unknown":
                             continue
                     elif str(rr.get("agent_id") or "") != str(agent):
                         continue
                 if tool and str(rr.get("tool_name") or "") != str(tool):
                     continue
                 if q:
-                    try:
-                        pq = json.loads(pay_cache.get(aid) or "{}")
-                    except Exception:
-                        pq = {}
+                    pq = _audit_object(pay_cache.get(aid))
                     resq = pq.get("result")
                     so = se = ""
                     if isinstance(resq, dict):
@@ -1288,21 +1326,13 @@ class _MonitorStore:
             missing = [x for x in ids if x not in pay]
             if missing:
                 ph = ",".join("?" * len(missing))
-                try:
-                    rs = self.rows(self.audit_db, "SELECT audit_id, payload_json FROM durable_audit_outbox WHERE audit_id IN (" + ph + ")", tuple(missing))
-                    for r in rs:
-                        if "_error" in r:
-                            continue
-                        pay[str(r["audit_id"])] = r.get("payload_json")
-                except Exception:
-                    pass
+                rs = self.query_rows(self.audit_db, "SELECT audit_id, payload_json FROM durable_audit_outbox WHERE audit_id IN (" + ph + ")", tuple(missing))
+                for row in rs:
+                    pay[str(row["audit_id"])] = row.get("payload_json")
             for c, rr in picked:
                 aid = str(c["audit_id"])
-                try:
-                    p = json.loads(pay.get(aid) or "{}")
-                except Exception:
-                    p = {}
-                res = p.get("result") or {}
+                p = _audit_object(pay.get(aid))
+                res = p["result"] if isinstance(p.get("result"), dict) else {}
                 _b = p.get("body") or {}
                 _tgt = _event_tgt(_b, rr)  # V47: helper chung voi feed/pending
                 # v20 (19/11/2026): decode base64 TRUOC tail — dong bo voi feed_events
@@ -1322,15 +1352,16 @@ class _MonitorStore:
                             "dur_ms": rr.get("duration_ms") or p.get("duration_ms"),
                             "outcome": rr.get("outcome"), "error_name": rr.get("error_name"),
                             "range": rr.get("range_label"),
-                            "err": (p.get("error_msg") or "")[:160], "tgt": _tgt or None, "out": _tail or None})
+                            "err": str(p.get("error_msg") or "")[:160], "tgt": _tgt or None, "out": _tail or None})
         out.sort(key=lambda x: str(x.get("id") or ""), reverse=True)
         out.sort(key=lambda x: -(x.get("epoch") or 0))  # v25: stable 2-pass = (epoch DESC, audit_id DESC) khop cursor
-        # v25: cursor trang ke tiep = (epoch, audit_id) dong cuoi; has_more theo lim
+        # A sparsely matching window can have zero hits and still have older candidates.
+        cursor = picked[-1][0] if len(picked) == lim else (cand[-1] if cand else None)
         return {"events": out, "count": len(out), "from": f, "to": t, "agent": agent, "tool": tool,
-                "q": q or None, "limit": lim, "error": err,
-                    "has_more": len(out) >= lim,
-                "next_before": (out[-1].get("epoch") if out else None),
-                "next_before_aid": (str(out[-1].get("id")) if out else None)}
+                "q": q or None, "limit": lim, "error": None,
+                "has_more": unscanned or bool(cand and cursor != cand[-1]),
+                "next_before": cursor["created_at"] if cursor else None,
+                "next_before_aid": str(cursor["audit_id"]) if cursor else None}
 
 
     def event_details(self, ids):
@@ -1348,27 +1379,13 @@ class _MonitorStore:
         if need:
             ph = ",".join("?" * len(need))
             rich = {}
-            try:
-                rs = self.rows(self.sessions_db, "SELECT audit_id,tool_name,target,range_label,outcome,error_name,agent_id,status,duration_ms,queue_wait_ms,natural_log_line,result_json FROM events WHERE audit_id IN (" + ph + ")", tuple(need))
-                for r in rs:
-                    if "_error" in r:
-                        continue
-                    rich[str(r["audit_id"])] = r
-            except Exception:
-                pass
+            rs = self.query_rows(self.sessions_db, "SELECT audit_id,tool_name,target,range_label,outcome,error_name,agent_id,status,duration_ms,queue_wait_ms,natural_log_line,result_json FROM events WHERE audit_id IN (" + ph + ")", tuple(need))
+            for row in rs:
+                rich[str(row["audit_id"])] = row
             pay = {}
-            try:
-                rs2 = self.rows(self.audit_db, "SELECT audit_id,payload_json FROM durable_audit_outbox WHERE audit_id IN (" + ph + ")", tuple(need))
-                for r in rs2:
-                    if "_error" in r:
-                        continue
-                    try:
-                        p = json.loads(r.get("payload_json") or "{}")
-                    except Exception:
-                        p = {}
-                    pay[str(r["audit_id"])] = p
-            except Exception:
-                pass
+            rs2 = self.query_rows(self.audit_db, "SELECT audit_id,payload_json FROM durable_audit_outbox WHERE audit_id IN (" + ph + ")", tuple(need))
+            for row in rs2:
+                pay[str(row["audit_id"])] = _audit_object(row.get("payload_json"))
             for aid in need:
                 p = pay.get(aid) or {}
                 rr = rich.get(aid)
@@ -1421,10 +1438,15 @@ class _MonitorRuntime:
     def __init__(self):
         self.store = _MonitorStore()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="toola-monitor")
+        # Queries own a separate SQLite connection cache and thread.
+        self.query_store = _MonitorStore()
+        self.query_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="toola-monitor-query")
+        self.published = asyncio.Event()
         self.wake = asyncio.Event()
         self.stopping = False
         self.last_activity = asyncio.get_running_loop().time()
-        self.request_slots = asyncio.Semaphore(12)
+        self.request_slots = asyncio.Semaphore(1)
+        self.live_slots = asyncio.Semaphore(4)
         self.poller = asyncio.create_task(self.poll(), name="toola-monitor-poller")
 
     async def run(self, func, *args):
@@ -1436,6 +1458,8 @@ class _MonitorRuntime:
             self.wake.clear()
             try:
                 await self.run(self.store.tick)
+                self.published.set()
+                self.published = asyncio.Event()
             except Exception:
                 _LOG.exception("Monitor snapshot refresh failed")
             if self.stopping:
@@ -1455,7 +1479,13 @@ class _MonitorRuntime:
             try:
                 await self.run(self.store.close)
             finally:
-                await asyncio.to_thread(self.executor.shutdown, wait=True, cancel_futures=True)
+                try:
+                    await asyncio.get_running_loop().run_in_executor(self.query_executor, self.query_store.close)
+                finally:
+                    await asyncio.gather(
+                        asyncio.to_thread(self.executor.shutdown, wait=True, cancel_futures=True),
+                        asyncio.to_thread(self.query_executor.shutdown, wait=True, cancel_futures=True),
+                    )
 
 
 _MONITOR = web.AppKey("toola_monitor", _MonitorRuntime)
@@ -1474,19 +1504,30 @@ async def _monitor_read(request):
             raise web.HTTPNotFound()
         params = _parameters(request, path)
     monitor = request.app[_MONITOR]
-    if path == "activity":
-        now = asyncio.get_running_loop().time()
-        if now - monitor.last_activity >= 60:
-            monitor.wake.set()
-        monitor.last_activity = now
     try:
         if path == "health":
             # Health reads the last complete snapshot even while the worker is busy.
             status, body = monitor.store.dispatch(path, params)
+        elif path == "activity":
+            now = asyncio.get_running_loop().time()
+            waking = now - monitor.last_activity >= 60 or not monitor.store.snapshot["data"]["snapshot_seq"]
+            monitor.last_activity = now
+            if waking:
+                published = monitor.published
+                monitor.wake.set()
+                # Give an idle poll a chance to refresh. A slow source cannot hold the live feed.
+                try:
+                    await asyncio.wait_for(published.wait(), timeout=0.35)
+                except asyncio.TimeoutError:
+                    pass
+            async with asyncio.timeout(4):
+                async with monitor.live_slots:
+                    status, body = await asyncio.to_thread(monitor.store.dispatch, path, params)
         else:
             async with asyncio.timeout(4):
                 async with monitor.request_slots:
-                    status, body = await monitor.run(monitor.store.dispatch, path, params)
+                    status, body = await asyncio.get_running_loop().run_in_executor(
+                        monitor.query_executor, monitor.query_store.dispatch, path, params)
         if status == 500:
             return _internal()
         if status not in {200, 400, 404} or len(body) > _MAX_BYTES:

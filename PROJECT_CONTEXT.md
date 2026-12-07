@@ -3,8 +3,8 @@
 This file is generated for CA routing. Read it before opening source files.
 
 - Root: `D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\8. ToolA\project-orchestrator`
-- Generated: 2026-11-21T06:06:26
-- Files indexed: 1062
+- Generated: 2026-12-07T17:18:14
+- Files indexed: 1139
 
 ## First Actions
 
@@ -26,37 +26,37 @@ Guardrail: NOT first tool in session -- NOT replacing find_symbol for defs -- es
 
 ## Groups
 
-- `config`: 52 files, 19649 LOC
-- `doc`: 336 files, 27912 LOC
-- `entrypoint`: 1 files, 16929 LOC
-- `script`: 15 files, 1401 LOC
-- `source`: 164 files, 101938 LOC
-- `test`: 466 files, 96629 LOC
-- `ui`: 2 files, 67 LOC
-- `unknown`: 26 files, 3408 LOC
+- `config`: 55 files, 20145 LOC
+- `doc`: 360 files, 29869 LOC
+- `entrypoint`: 1 files, 17573 LOC
+- `script`: 15 files, 1410 LOC
+- `source`: 168 files, 95741 LOC
+- `test`: 506 files, 111191 LOC
+- `ui`: 5 files, 10352 LOC
+- `unknown`: 29 files, 4049 LOC
 
 ## Highest Value Files
 
-- `orchestrator_server.py` | group `entrypoint` | lang `python` | LOC 16929 | weight 24: large_file: use symbols, search, or bounded ranges before full read
-- `code_tools.py` | group `source` | lang `python` | LOC 19926 | weight 20: large_file: use symbols, search, or bounded ranges before full read
-- `surgical_mapper.py` | group `source` | lang `python` | LOC 1689 | weight 20: large_file: use symbols, search, or bounded ranges before full read
-- `.council/_r3_before/os_head.py` | group `source` | lang `python` | LOC 13917 | weight 15: large_file: use symbols, search, or bounded ranges before full read
-- `tools_v15.py` | group `source` | lang `python` | LOC 8686 | weight 15: large_file: use symbols, search, or bounded ranges before full read
-- `orchestrator/tools/write/core.py` | group `source` | lang `python` | LOC 2184 | weight 15: large_file: use symbols, search, or bounded ranges before full read
-- `orchestrator/tools/search.py` | group `source` | lang `python` | LOC 2055 | weight 15: large_file: use symbols, search, or bounded ranges before full read
-- `orchestrator/session/store.py` | group `source` | lang `python` | LOC 2153 | weight 15: large_file: use symbols, search, or bounded ranges before full read
-- `orchestrator/search_snapshots.py` | group `source` | lang `python` | LOC 1312 | weight 15: large_file: use symbols, search, or bounded ranges before full read
-- `orchestrator/graph/tools.py` | group `source` | lang `python` | LOC 1373 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `orchestrator_server.py` | group `entrypoint` | lang `python` | LOC 17573 | weight 24: large_file: use symbols, search, or bounded ranges before full read
+- `code_tools.py` | group `source` | lang `python` | LOC 20167 | weight 20: large_file: use symbols, search, or bounded ranges before full read
+- `surgical_mapper.py` | group `source` | lang `python` | LOC 2445 | weight 20: large_file: use symbols, search, or bounded ranges before full read
+- `tools_v15.py` | group `source` | lang `python` | LOC 8870 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `orchestrator/web_ui/matrix.js` | group `source` | lang `javascript` | LOC 3986 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `orchestrator/tools/write/core.py` | group `source` | lang `python` | LOC 2270 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `orchestrator/tools/search.py` | group `source` | lang `python` | LOC 2082 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `orchestrator/web_views.py` | group `source` | lang `python` | LOC 1389 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `orchestrator/session/store.py` | group `source` | lang `python` | LOC 2226 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `orchestrator/search_snapshots.py` | group `source` | lang `python` | LOC 1426 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `orchestrator/graph/tools.py` | group `source` | lang `python` | LOC 1405 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `orchestrator/web_ui/main.html` | group `ui` | lang `html` | LOC 2922 | weight 15: large_file: use symbols, search, or bounded ranges before full read
 - `orchestrator/server/mcp_stdio.py` | group `source` | lang `python` | LOC 1626 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `orchestrator/server/audit_writer.py` | group `source` | lang `python` | LOC 1553 | weight 15: large_file: use symbols, search, or bounded ranges before full read
 - `orchestrator/t4_bridge.py` | group `source` | lang `python` | LOC 914 | weight 15: large_file: use symbols, search, or bounded ranges before full read
-- `orchestrator/server/audit_writer.py` | group `source` | lang `python` | LOC 1486 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `ledger_sweep.py` | group `source` | lang `python` | LOC 900 | weight 15: large_file: use symbols, search, or bounded ranges before full read
 - `orchestrator/core/ca_policy_matrix.py` | group `source` | lang `python` | LOC 920 | weight 15: large_file: use symbols, search, or bounded ranges before full read
-- `orchestrator/tools/ocr_review.py` | group `source` | lang `python` | LOC 757 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `orchestrator/tools/ocr_review.py` | group `source` | lang `python` | LOC 758 | weight 15: large_file: use symbols, search, or bounded ranges before full read
 - `orchestrator/tools/read/context.py` | group `source` | lang `python` | LOC 794 | weight 15: large_file: use symbols, search, or bounded ranges before full read
-- `orchestrator/lifecycle/restart_control_service.py` | group `source` | lang `python` | LOC 886 | weight 15: large_file: use symbols, search, or bounded ranges before full read
-- `orchestrator/mcp_packs/generator.py` | group `source` | lang `python` | LOC 1100 | weight 15: large_file: use symbols, search, or bounded ranges before full read
-- `orchestrator/graph/indexer.py` | group `source` | lang `python` | LOC 983 | weight 15: large_file: use symbols, search, or bounded ranges before full read
-- `orchestrator/graph/query.py` | group `source` | lang `python` | LOC 883 | weight 15: large_file: use symbols, search, or bounded ranges before full read
+- `orchestrator/lifecycle/restart_control_service.py` | group `source` | lang `python` | LOC 891 | weight 15: large_file: use symbols, search, or bounded ranges before full read
 
 ## Entrypoints
 
@@ -64,16 +64,16 @@ Guardrail: NOT first tool in session -- NOT replacing find_symbol for defs -- es
 
 ## Hotspots
 
-- `orchestrator_server.py`: complexity 3998, 16929 LOC, group `entrypoint`
-- `code_tools.py`: complexity 3703, 19926 LOC, group `source`
-- `.council/_r3_before/os_head.py`: complexity 3253, 13917 LOC, group `source`
-- `tools_v15.py`: complexity 1841, 8686 LOC, group `source`
+- `orchestrator_server.py`: complexity 4192, 17573 LOC, group `entrypoint`
+- `code_tools.py`: complexity 3763, 20167 LOC, group `source`
+- `tools_v15.py`: complexity 1881, 8870 LOC, group `source`
+- `orchestrator/web_ui/matrix.js`: complexity 817, 3986 LOC, group `source`
+- `surgical_mapper.py`: complexity 595, 2445 LOC, group `source`
 - `examples/mcp_175_tool_rag.html`: complexity 569, 5 LOC, group `ui`
-- `orchestrator/tools/write/core.py`: complexity 526, 2184 LOC, group `source`
-- `orchestrator/tools/search.py`: complexity 521, 2055 LOC, group `source`
-- `orchestrator/session/store.py`: complexity 422, 2153 LOC, group `source`
-- `surgical_mapper.py`: complexity 400, 1689 LOC, group `source`
-- `orchestrator/search_snapshots.py`: complexity 310, 1312 LOC, group `source`
+- `orchestrator/tools/write/core.py`: complexity 548, 2270 LOC, group `source`
+- `orchestrator/tools/search.py`: complexity 524, 2082 LOC, group `source`
+- `orchestrator/web_views.py`: complexity 486, 1389 LOC, group `source`
+- `orchestrator/session/store.py`: complexity 438, 2226 LOC, group `source`
 
 ## Deterministic Rules
 

@@ -57,6 +57,18 @@ try:
 except Exception as exc:
     logging.getLogger(__name__).warning("__pycache__ cleanup failed: %s", exc)
 
+# P3 (restart-race R1-B): arm a recoverable boot traceback BEFORE the heavy local
+# imports below, so an exception raised while importing code_tools / orchestrator
+# (e.g. a transient DB failure during writer construction) still lands in the
+# per-boot log + orchestrator.log instead of a silent windowless exit. The launcher
+# redirects stdout/stderr to the same per-boot file and passes its path via
+# ORCHESTRATOR_BOOT_LOG; faulthandler covers native crashes (0xC0000005 precedent).
+try:
+    from orchestrator.lifecycle.boot_traceback import install_boot_traceback as _install_boot_tb
+    _install_boot_tb()
+except Exception:
+    logging.getLogger(__name__).exception("boot traceback install failed")
+
 import code_tools as ct
 import path_runtime
 from orchestrator.council.identity import assert_unique_canonical_ids, canonical_id
@@ -7396,7 +7408,64 @@ def _council_resolve_model(agent: str, provider_override: str = "", model_overri
                                   warnings=warnings, fallback_policy=policy)
 
 
-def _council_attest_model(raw: str, request_id: str = "", session_id: str = "") -> tuple[str | None, str | None, str]:
+def _council_envelope_identity(value):
+    """CMU R6 M1: THE single matcher for "is this an identity envelope".
+    A result/final_result dict carrying provider AND model is a full identity;
+    carrying exactly ONE of them is a partial identity; carrying neither is not
+    an identity at all. Returns (provider, model) with '' for the absent field,
+    or None when the record is not an identity envelope. Both the bounded watch
+    (_council_first_identity_seen) and the final attestation gate
+    (_council_attest_model) classify through THIS helper -- one definition, no
+    drift between the two paths."""
+    if not isinstance(value, dict):
+        return None
+    if str(value.get("type") or "") not in {"result", "final_result"}:
+        return None
+    provider = str(value.get("provider") or "").strip()
+    model = str(value.get("model") or "").strip()
+    if not (provider or model):
+        return None
+    return (provider, model)
+
+
+def _council_identity_conflict(identities, provider_hint: str = '') -> bool:
+    """CMU R6 M1: shared compatibility semantics for a set of identity tuples
+    (as classified by _council_envelope_identity). A partial identity whose
+    present fields AGREE with every other identity adds no contradiction; two
+    identities disagreeing on a field BOTH carry are conflict evidence. Model
+    comparison uses the canonical form (provider prefix stripped, r2 M3).
+    R8 M1: provider_hint is the RESOLVED route provider, passed by the final
+    gate (from finalize) and by the watch (expected_provider); it is the hint
+    whenever an envelope carries no provider field, so two model-only partials
+    that are bare/qualified forms of ONE route model are equivalent, not a
+    conflict. Only when no route hint exists does the helper fall back to a
+    provider found in the evidence. ONE canonicalization source (the r2
+    helper) is shared by the conflict gate, the substitution check and the
+    watch, so they can never conclude differently on the same stream."""
+    ids = [t for t in identities if t and (t[0] or t[1])]
+    if len(ids) < 2:
+        return False
+    hint = str(provider_hint or '').strip()
+    if not hint:
+        for p, _m in ids:
+            if p:
+                hint = p
+                break
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            p1, m1 = ids[i]
+            p2, m2 = ids[j]
+            if p1 and p2 and p1 != p2:
+                return True
+            if m1 and m2:
+                h1 = p1 or hint
+                h2 = p2 or hint
+                if _council_canonical_model_id(m1, h1) != _council_canonical_model_id(m2, h2):
+                    return True
+    return False
+
+
+def _council_attest_model(raw: str, request_id: str = "", session_id: str = "", provider_hint: str = "") -> tuple[set, str]:
     # Only provider-native final-result envelopes bound to this dispatch may attest identity.
     identities: set[tuple[str, str]] = set()
     expected_request, expected_session = str(request_id or ""), str(session_id or "")
@@ -7407,26 +7476,39 @@ def _council_attest_model(raw: str, request_id: str = "", session_id: str = "") 
             continue
         if not isinstance(value, dict) or str(value.get("type") or "") not in {"result", "final_result"}:
             continue
-        record_request = str(value.get("request_id") or "")
-        record_session = str(value.get("session_id") or "")
+        record_request = str(value.get('request_id') or '')
+        record_session = str(value.get('session_id') or '')
         request_matches = bool(expected_request and record_request == expected_request)
         session_matches = bool(expected_session and record_session == expected_session)
-        if expected_request and record_request != expected_request:
+        # A present-but-wrong request_id marks a foreign dispatch: reject. An
+        # ABSENT request_id is not a mismatch -- the plugin emitter binds by
+        # session_id only, so a session match alone anchors the envelope (CMU).
+        if expected_request and record_request and record_request != expected_request:
             continue
         if expected_session and record_session != expected_session:
             continue
         if not (request_matches or session_matches):
             continue
-        provider = str(value.get("provider") or "").strip()
-        model = str(value.get("model") or "").strip()
-        if provider or model:
-            identities.add((provider, model))
-    if len(identities) > 1:
-        return None, None, "COUNCIL_MODEL_ATTESTATION_CONFLICT"
-    if not identities:
-        return None, None, ""
-    provider, model = next(iter(identities))
-    return provider or None, model or None, ""
+        # CMU R6 M1: classify through the SAME helper the bounded watch uses.
+        ident = _council_envelope_identity(value)
+        if ident is not None:
+            identities.add(ident)
+    # CMU R6 M1: conflict = identities disagreeing on a field BOTH carry, via
+    # the SAME compatibility semantics as the watch. A partial identity whose
+    # present fields agree with the full one is NOT a conflict (one matcher,
+    # one conclusion). Full-vs-full disagreement keeps the r1-r5 behavior.
+    # CMU R8 M1: canonicalize with the RESOLVED route provider when the
+    # evidence carries no provider field -- one canonicalization source shared
+    # by the conflict gate, the substitution check and the watch (r2 helper).
+    if _council_identity_conflict(identities, provider_hint):
+        return identities, "COUNCIL_MODEL_ATTESTATION_CONFLICT"
+    # CMU R7 M1: attest returns the WHOLE identity evidence set (every
+    # provider/model field observed on a bound envelope), not one chosen
+    # "fullest" identity -- choosing one discarded the other partial's field
+    # and let a wrong model escape the substitution check. The pairwise
+    # conflict verdict keeps the r6 mechanism and the r6 label; the caller
+    # (finalize) checks substitution PER FIELD over the whole set.
+    return identities, ""
 
 
 def _council_harness_started(raw: str) -> bool:
@@ -7509,38 +7591,124 @@ def _council_launcher_argv_too_long(raw: str, returncode: int | None = None) -> 
     return False
 
 
+def _council_canonical_model_id(model: str, resolved_provider: str = '') -> str:
+    """Comparable form of a model id: strip ONLY the known resolved-provider
+    prefix ('framewharf/qwen4-max' -> 'qwen4-max'). A model namespace
+    ('minimaxai/minimax-m3.1-flash') is part of the model id itself and
+    must NOT be stripped or read as a provider (CMU M3). Without a known
+    provider the id is compared as-is (no provider inferred from a '/')."""
+    text = str(model or '').strip()
+    provider = str(resolved_provider or '').strip()
+    if provider and text.startswith(provider + '/'):
+        return text[len(provider) + 1:]
+    return text
+
+
+def _council_harness_error_label(raw: str) -> str:
+    """Real provider-native error envelope -> truthful harness error label.
+    opencode emits {type:error, error:{name, data:{message, ref}}}; a harness
+    failure must never be masked by COUNCIL_MODEL_UNVERIFIED (CMU Q3: rc=1
+    UnknownError err_0e318f18 was labeled COUNCIL_MODEL_UNVERIFIED)."""
+    for line in split_lines(str(raw or '')):
+        stripped = line.strip()
+        if not (stripped.startswith('{') and stripped.endswith('}')):
+            continue
+        try:
+            value = json.loads(stripped)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(value, dict) or str(value.get('type') or '') != 'error':
+            continue
+        err = value.get('error')
+        name, ref = '', ''
+        if isinstance(err, dict):
+            name = str(err.get('name') or '')
+            data = err.get('data')
+            if isinstance(data, dict):
+                ref = str(data.get('ref') or '')
+        elif isinstance(err, str):
+            name = err
+        label = 'COUNCIL_HARNESS_ERROR'
+        if name:
+            label += ':' + name
+        if ref:
+            label += ':' + ref
+        return label
+    return ''
+
+
 def _council_finalize_model_resolution(resolution: CouncilModelResolution, raw: str,
-                                       risk_level: str = "unknown", dev_level: str = "unknown",
-                                       request_id: str = "", session_id: str = "",
+                                       risk_level: str = 'unknown', dev_level: str = 'unknown',
+                                       request_id: str = '', session_id: str = '',
                                        returncode: int | None = None) -> tuple[CouncilModelResolution, str]:
     # A harness that never started emits no attestation at all, which used to be
     # reported as the misleading COUNCIL_MODEL_UNVERIFIED. Name the launcher failure.
     if _council_launcher_argv_too_long(raw, returncode):
-        return (replace(resolution, resolution_status="unavailable",
-                        warnings=resolution.warnings + ({"warning_name": "HARNESS_ARGV_TOO_LONG"},)),
-                "COUNCIL_HARNESS_ARGV_TOO_LONG")
-    observed_provider, observed_model, attestation_error = _council_attest_model(raw, request_id, session_id)
-    high_risk = str(risk_level).lower() in {"high", "critical"} or str(dev_level).lower() in {"high", "critical", "architecture"}
+        return (replace(resolution, resolution_status='unavailable',
+                        warnings=resolution.warnings + ({'warning_name': 'HARNESS_ARGV_TOO_LONG'},)),
+                'COUNCIL_HARNESS_ARGV_TOO_LONG')
+    # Harness failure outranks the identity gates: a native error envelope or a
+    # non-zero exit is the REAL cause and keeps its own label (CMU Q3).
+    harness_error = _council_harness_error_label(raw)
+    if not harness_error and returncode is not None and returncode != 0:
+        harness_error = f'COUNCIL_HARNESS_ERROR:exit_{returncode}'
+    if harness_error:
+        return (replace(resolution, resolution_status='unavailable',
+                        warnings=resolution.warnings + ({'warning_name': 'HARNESS_ERROR', 'error': harness_error},)),
+                harness_error)
+    identities, attestation_error = _council_attest_model(raw, request_id, session_id,
+                                                          resolution.resolved_provider)
+    high_risk = str(risk_level).lower() in {'high', 'critical'} or str(dev_level).lower() in {'high', 'critical', 'architecture'}
     if attestation_error:
-        final = replace(resolution, resolution_status="unavailable",
-                        warnings=resolution.warnings + ({"warning_name": "HARNESS_IDENTITY_CONFLICT"},))
+        final = replace(resolution, resolution_status='unavailable',
+                        warnings=resolution.warnings + ({'warning_name': 'HARNESS_IDENTITY_CONFLICT'},))
         return final, attestation_error
-    provider_mismatch = bool(observed_provider and observed_provider != resolution.resolved_provider)
-    model_mismatch = bool(observed_model and observed_model != resolution.resolved_model)
+    # CMU R7 M1: BẢO TOÀN mọi bằng chứng provider/model đã quan sát. Choosing
+    # ONE "fullest" identity (r6) discarded the other partial's field: a
+    # model-only "other" envelope plus a provider-only envelope of the right
+    # provider lost the wrong-model evidence and low risk accepted the reply.
+    # Substitution is now checked PER FIELD over the WHOLE identity set; the
+    # pairwise conflict check keeps the r6 mechanism. Complementary partials
+    # never upgrade to exact (identity_complete below needs a FULL envelope).
+    providers = {p for p, _m in identities if p}
+    models = {m for _p, m in identities if m}
+    provider_mismatch = any(p != resolution.resolved_provider for p in providers)
+    # CMU M3: compare each observed model on its bare/qualified form only.
+    # The catalog stores provider-qualified ids ('framewharf/qwen4-max',
+    # 'nvidia/minimaxai/minimax-m3.1-flash') while the native envelope
+    # reports the modelID as the API sees it ('qwen4-max',
+    # 'minimaxai/minimax-m3.1-flash'). The namespace inside a model id is
+    # NOT a provider claim -- provider is compared on its own field above.
+    expected_model = _council_canonical_model_id(resolution.resolved_model, resolution.resolved_provider)
+    model_mismatch = any(_council_canonical_model_id(m, resolution.resolved_provider) != expected_model for m in models)
+    # Reporting semantics (R7): observed_provider/observed_model are set only
+    # when the WHOLE evidence set agrees on that field (models agree on the
+    # canonical bare/qualified form, r2 M3); any disagreement keeps the
+    # mismatch label and reports None for the disputed field, so a single
+    # reported identity can never stand for contradictory evidence.
+    observed_provider = next(iter(providers)) if len(providers) == 1 else None
+    canonical_models = {_council_canonical_model_id(m, resolution.resolved_provider) for m in models}
+    # Deterministic pick when bare/qualified forms of ONE model id agree.
+    observed_model = min(models) if len(canonical_models) == 1 else None
     if provider_mismatch or model_mismatch:
-        warning_name = "HARNESS_PROVIDER_SUBSTITUTED" if provider_mismatch and not model_mismatch else "HARNESS_MODEL_SUBSTITUTED"
+        warning_name = 'HARNESS_PROVIDER_SUBSTITUTED' if provider_mismatch and not model_mismatch else 'HARNESS_MODEL_SUBSTITUTED'
         final = replace(resolution, observed_provider=observed_provider, observed_model=observed_model,
-                        resolution_status="unavailable", warnings=resolution.warnings + ({"warning_name": warning_name},))
-        return final, "COUNCIL_MODEL_SUBSTITUTED"
-    identity_complete = bool(observed_model and (observed_provider or not resolution.resolved_provider))
+                        resolution_status='unavailable', warnings=resolution.warnings + ({'warning_name': warning_name},))
+        return final, 'COUNCIL_MODEL_SUBSTITUTED'
+    # R7: exact still requires a FULL identity envelope (both fields on ONE
+    # record) matching the route -- complementary partials never upgrade to
+    # exact (the r6 rule is preserved). Any mismatch already returned above,
+    # so a full identity in the set necessarily matches the requested route.
+    has_full_identity = any(p and m for p, m in identities)
+    identity_complete = has_full_identity or (bool(models) and not resolution.resolved_provider)
     if identity_complete:
-        status = "explicit_fallback" if resolution.resolution_status == "explicit_fallback" else "exact"
+        status = 'explicit_fallback' if resolution.resolution_status == 'explicit_fallback' else 'exact'
         return replace(resolution, observed_provider=observed_provider, observed_model=observed_model,
-                       resolution_status=status), ""
+                       resolution_status=status), ''
     final = replace(resolution, observed_provider=observed_provider, observed_model=observed_model,
-                    resolution_status="unverified",
-                    warnings=resolution.warnings + ({"warning_name": "HARNESS_MODEL_UNVERIFIED"},))
-    return final, "COUNCIL_MODEL_UNVERIFIED" if high_risk else ""
+                    resolution_status='unverified',
+                    warnings=resolution.warnings + ({'warning_name': 'HARNESS_MODEL_UNVERIFIED'},))
+    return final, 'COUNCIL_MODEL_UNVERIFIED' if high_risk else ''
 
 
 def _council_validate_model_setting(agent: str, provider: str, model: str) -> dict:
@@ -8983,6 +9151,13 @@ async def _council_enqueue_or_run(
     if resolution.resolution_status == "unavailable":
         return {"ok": False, "error_name": "COUNCIL_MODEL_UNAVAILABLE", "error": "requested model is unavailable",
                 "agent": target, **resolution.as_dict()}
+    # CMU M2: the common enqueue path is the ONE admission matcher for
+    # BOTH sync and async dispatch; the async preack calls the same helper.
+    _attest_error = _council_attest_admission_error(
+        target, metadata, resolution,
+        str(metadata.get("risk_level", "unknown")), str(metadata.get("dev_level", "unknown")))
+    if _attest_error:
+        return _attest_error
     provider, model = resolution.resolved_provider, resolution.resolved_model
     runtime_key = _council_runtime_key(target, model)
     _artifact_path = _council_extract_artifact_path(text)
@@ -10096,6 +10271,16 @@ def _council_extract_codex_thread_id(stdout: str) -> str:
     return ""
 
 
+# CMU R4 H1: measured native opencode stream event types that carry a top-level
+# session field and may seed the session anchor. Source: real raw dispatch logs
+# .council/live_raw_ope_*.log (31 files, 298 session-bearing records) cross-checked
+# against cmuinv_qwen4_logs_scan_raw.json. result/final_result envelopes are the
+# attestation claim and are deliberately EXCLUDED -- they never seed the anchor.
+_COUNCIL_OPENCODE_NATIVE_EVENT_TYPES = frozenset({
+    "step_start", "step_finish", "tool_use", "text", "error",
+})
+
+
 def _council_extract_opencode_session_id(stdout: str) -> str:
     """Capture sessionID from `opencode run --format json` output."""
     for ln in split_lines(stdout):
@@ -10106,18 +10291,85 @@ def _council_extract_opencode_session_id(stdout: str) -> str:
             obj = json.loads(s)
         except Exception:
             continue
-        stack = [obj]
-        while stack:
-            cur = stack.pop()
-            if isinstance(cur, dict):
-                for k in ("sessionID", "sessionId", "session_id"):
-                    if cur.get(k):
-                        return str(cur[k])
-                stack.extend(cur.values())
-            elif isinstance(cur, list):
-                stack.extend(cur)
+        # CMU H2/R3 H1/R4 H1: the anchor seeds ONLY from a whitelisted native
+        # event type (measured from .council/live_raw_ope_*.log: step_start,
+        # step_finish, tool_use, text, error). result/final_result envelopes are
+        # the claim being verified and never seed; arbitrary JSON (bare
+        # {"session_id":...}, type:"metadata", unknown types) creates no anchor.
+        # CMU R5 H1: ALL session identifiers of the record -- top-level AND the
+        # direct native metadata part.sessionID (census: 295/295 real parts
+        # carry it equal to top-level) -- must agree. A self-contradictory
+        # record never seeds the anchor; the first CONSISTENT native record
+        # wins. No recursion into tool input/output payloads.
+        if not isinstance(obj, dict):
+            continue
+        if str(obj.get("type") or "") not in _COUNCIL_OPENCODE_NATIVE_EVENT_TYPES:
+            continue
+        vals = _council_native_session_ids(obj)
+        if not vals:
+            # CMU R5 H1: a whitelisted native record with NO session identifier
+            # at all is a minimal fake (the real corpus carries top-level
+            # sessionID on 298/298 native records). It never seeds the anchor.
+            continue
+        if len(set(vals)) == 1:
+            return vals[0]
     return ""
 
+
+def _council_native_session_ids(obj: dict) -> list:
+    """CMU R5 H1: session identifiers carried by a whitelisted native record.
+    Measured corpus (.council/live_raw_ope_*.log, 298 native records): the ONLY
+    session fields are top-level sessionID (298/298) and part.sessionID
+    (295/295 records that have a part; always equal to the top-level value).
+    part.sessionID is DIRECT native metadata -- not a recursion into tool
+    input/output payloads, which still never count. sessionId/session_id
+    top-level aliases stay accepted for shape tolerance."""
+    vals = []
+    for k in ("sessionID", "sessionId", "session_id"):
+        v = obj.get(k)
+        if isinstance(v, str) and v:
+            vals.append(v)
+    part = obj.get("part")
+    if isinstance(part, dict):
+        v = part.get("sessionID")
+        if isinstance(v, str) and v:
+            vals.append(v)
+    return vals
+
+
+def _council_stream_has_foreign_session(stdout: str, anchor: str) -> bool:
+    """CMU R3 H1 / R5 H1: True when any JSON stream line carries a session
+    identifier that DIFFERS from the anchor. Top-level session fields count on
+    every JSON line (as in r3); on whitelisted native records the direct
+    native metadata part.sessionID counts too (measured: every real part
+    carries it equal to the top-level session). A record whose own identifiers
+    contradict each other is foreign against ANY anchor. Lines without session
+    fields are not a foreign claim; nested tool payloads never count."""
+    anchor = str(anchor or '').strip()
+    if not anchor:
+        return False
+    for ln in split_lines(stdout):
+        s = ln.strip()
+        if not (s.startswith('{') and s.endswith('}')):
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if str(obj.get("type") or "") in _COUNCIL_OPENCODE_NATIVE_EVENT_TYPES:
+            vals = _council_native_session_ids(obj)
+        else:
+            vals = []
+            for k in ("sessionID", "sessionId", "session_id"):
+                v = obj.get(k)
+                if isinstance(v, str) and v:
+                    vals.append(v)
+        for v in vals:
+            if v != anchor:
+                return True
+    return False
 
 def _council_extract_pi_session_id(stdout: str) -> str:
     """Newest pi session UUID under ~/.pi/projects/<encoded_path>/."""
@@ -10668,7 +10920,78 @@ def _council_parse_hermes_chat(raw: str, sent_prompt: str = "") -> tuple[str, st
     return _council_reply_tail(reply), reasoning
 
 
-def _council_communicate_idle(proc, input_text, idle_sec=None, hard_cap_sec=None, live_path=""):
+# CLU M1: bounded first-identity window for high-risk attest routes.
+# 60s is above the measured opencode startup+first-envelope latency and
+# far below a real workload (22-50 min); a broken emitter is stopped
+# early with COUNCIL_HARNESS_NO_IDENTITY instead of burning the workload.
+_COUNCIL_FIRST_IDENTITY_WINDOW_SEC = 60.0
+
+
+def _council_first_identity_seen(text: str, expected_provider: str = '',
+                                   expected_model: str = '',
+                                   expected_request: str = '',
+                                   expected_session: str = '') -> bool:
+    """CMU R5 M1: True only while ALL evidence seen so far is consistent with
+    THIS dispatch: a known anchor exists, EVERY session identifier in the
+    stream (top-level on any JSON line, plus part.sessionID on native records)
+    agrees with the anchor, and at least one identity envelope matches
+    anchor+route+request. State is REVOCABLE: a foreign session or a
+    conflicting identity appearing after a valid envelope makes this False
+    again, so the bounded watch keeps counting and kills at the deadline.
+    The final gate keeps its own MISMATCH/CONFLICT labels unchanged."""
+    anchor = str(expected_session or '').strip() or _council_extract_opencode_session_id(text)
+    if not anchor:
+        return False
+    # Invariant I: any contradictory session identifier anywhere in the stream
+    # revokes the identity state (native part metadata included).
+    if _council_stream_has_foreign_session(text, anchor):
+        return False
+    identities = set()
+    matched = False
+    for _ln in split_lines(text):
+        _s = _ln.strip()
+        if not (_s.startswith('{') and _s.endswith('}')):
+            continue
+        try:
+            _obj = json.loads(_s)
+        except Exception:
+            continue
+        if not isinstance(_obj, dict):
+            continue
+        # CMU R6 M1: ONE matcher shared with the final gate. A partial identity
+        # (exactly one of provider/model) IS identity evidence: if it
+        # contradicts the seen identity or the expected route it revokes; if
+        # its present fields agree it adds no contradiction.
+        ident = _council_envelope_identity(_obj)
+        if ident is None:
+            continue
+        provider, model = ident
+        record_request = str(_obj.get('request_id') or '').strip()
+        if expected_request and record_request and record_request != expected_request:
+            continue
+        record_session = str(_obj.get('session_id') or '').strip()
+        if record_session != anchor:
+            continue
+        identities.add(ident)
+        if not (provider and model):
+            # Partial: only a FULL envelope matching the route can establish
+            # identity; a partial one never establishes it alone, but it is
+            # kept in the evidence set for the shared conflict check below.
+            continue
+        if expected_provider and provider != expected_provider:
+            continue
+        if expected_model and _council_canonical_model_id(model, expected_provider) != _council_canonical_model_id(expected_model, expected_provider):
+            continue
+        matched = True
+    # Invariant II (r5) + R6: ANY contradictory identity evidence for the SAME
+    # session -- full OR partial -- revokes, through the SAME compatibility
+    # semantics the final gate uses. Never latch.
+    if _council_identity_conflict(identities, expected_provider):
+        return False
+    return matched
+
+def _council_communicate_idle(proc, input_text, idle_sec=None, hard_cap_sec=None, live_path="",
+                               first_identity_watch=None, first_identity_window_sec=0):
     """Drain a council worker until it exits, without execution timeouts.
 
     Legacy timeout arguments remain accepted for compatibility but are ignored.
@@ -10734,7 +11057,38 @@ def _council_communicate_idle(proc, input_text, idle_sec=None, hard_cap_sec=None
                 proc.stdin.close()
             except Exception:
                 pass
-    proc.wait()
+    _fi_seen = False
+    _fi_killed = False
+    _fi_start = time.monotonic()
+    while True:
+        try:
+            proc.wait(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        except Exception:
+            break
+        if (first_identity_watch is not None and first_identity_window_sec > 0):
+            # CMU R4 M1: re-validate EVERY cycle, even after a prior identity was
+            # seen. An envelope that arrived before any native anchor could have
+            # stopped the watch under the old latch; if the real anchor later
+            # differs from that envelope's session, the identity is foreign and
+            # the bounded deadline must still kill. The window keeps running
+            # until a KNOWN-anchor-matching identity is present; past the window
+            # without one -> kill (no_identity).
+            try:
+                _fi_seen = bool(first_identity_watch("".join(out_chunks)))
+            except Exception:
+                _fi_seen = False
+            if (not _fi_seen
+                    and (time.monotonic() - _fi_start) >= first_identity_window_sec):
+                _fi_killed = True
+                _council_kill_process_tree(proc.pid)
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                break
     for thread in threads:
         thread.join()
     if live_fh is not None:
@@ -10743,6 +11097,8 @@ def _council_communicate_idle(proc, input_text, idle_sec=None, hard_cap_sec=None
             live_fh.close()
         except Exception:
             pass
+    if _fi_killed:
+        return ("".join(out_chunks), "".join(err_chunks), True, "no_identity")
     return ("".join(out_chunks), "".join(err_chunks), False, "")
 
 
@@ -10890,9 +11246,28 @@ def _council_run_agent(agent: str, prompt: str, timeout_sec: int = 6000,
         try:
             if request_id:
                 _council_runtime_set_worker_pid(runtime_key or agent, request_id, proc.pid)
+            _fi_watch = None
+            _fa_meta = risk_level or 'unknown'
+            _fa_dev = dev_level or 'unknown'
+            _fa_high = (str(_fa_meta).lower() in {'high', 'critical'}
+                        or str(_fa_dev).lower() in {'high', 'critical', 'architecture'})
+            if _fa_high and agent in ('ope', 'kilo'):
+                if _council_attest_capability(agent).get('capable'):
+                    _exp_provider = resolution.resolved_provider
+                    _exp_model = resolution.resolved_model
+                    _exp_request = str(request_id or '')
+                    _exp_session = str(resume_id or new_session_id or '')
+                    def _fi_watch(text: str) -> bool:
+                        return _council_first_identity_seen(
+                            text, expected_provider=_exp_provider,
+                            expected_model=_exp_model,
+                            expected_request=_exp_request,
+                            expected_session=_exp_session)
             try:
                 stdout, stderr, timed_out, timeout_kind = _council_communicate_idle(
                     proc, input_text, idle_value, hard_cap_value, live_path,
+                    first_identity_watch=_fi_watch,
+                    first_identity_window_sec=(_COUNCIL_FIRST_IDENTITY_WINDOW_SEC if _fi_watch else 0),
                 )
             except Exception:
                 _council_kill_process_tree(proc.pid)
@@ -10914,16 +11289,35 @@ def _council_run_agent(agent: str, prompt: str, timeout_sec: int = 6000,
                 proc.wait(timeout=5)
             except Exception:
                 pass
-            raw = ((stdout or "") + ("\n" + stderr if stderr else "")).strip()
+            raw = ((stdout or '') + ('\n' + stderr if stderr else '')).strip()
+            _timeout_session = resume_id or new_session_id
+            if agent in ('ope', 'kilo'):
+                _timeout_session = _council_extract_opencode_session_id(raw) or _timeout_session
+            final_resolution, model_error = _council_finalize_model_resolution(
+                resolution, raw, risk_level, dev_level, request_id=request_id,
+                session_id=_timeout_session, returncode=None)
             if not context_mode:
                 _council_cleanup_broker_session_async(agent, raw, prompt, run_started_at)
-            final_resolution, _ = _council_finalize_model_resolution(
-                resolution, raw, risk_level, dev_level, request_id=request_id,
-                session_id=resume_id or new_session_id, returncode=None)
-            return {"ok": False, "returncode": None, "reply": _council_clean_timeout(raw),
-                    "raw_preview": raw[:4000], "error": "timeout", "timeout_kind": timeout_kind,
-                    "provider": final_resolution.resolved_provider, "model": final_resolution.resolved_model,
-                    "model_resolution": final_resolution.as_dict()}
+            _harness_label = model_error if model_error.startswith('COUNCIL_HARNESS_') else ('COUNCIL_MODEL_ATTESTATION_CONFLICT' if model_error == 'COUNCIL_MODEL_ATTESTATION_CONFLICT' else '')
+            _error_cause = 'no_identity' if timeout_kind == 'no_identity' else 'timeout'
+            if timeout_kind == 'no_identity':
+                # CMU R3 M2: a native harness error already identified by finalize
+                # keeps the PRIMARY label (r1 precedence); no_identity demotes
+                # to a warning. Only when no native cause exists does
+                # COUNCIL_HARNESS_NO_IDENTITY become the primary error_name.
+                _native = model_error.startswith('COUNCIL_HARNESS_ERROR')
+                if not _native:
+                    _harness_label = 'COUNCIL_HARNESS_NO_IDENTITY'
+                    _error_cause = 'no_identity'
+                else:
+                    _error_cause = model_error
+                final_resolution = replace(final_resolution, resolution_status='unavailable',
+                                           warnings=final_resolution.warnings + ({'warning_name': 'HARNESS_NO_IDENTITY'},))
+            return {'ok': False, 'returncode': None, 'reply': _council_clean_timeout(raw),
+                    'raw_preview': raw[:4000], 'error': _error_cause, 'timeout_kind': timeout_kind,
+                    'error_name': _harness_label,
+                    'provider': final_resolution.resolved_provider, 'model': final_resolution.resolved_model,
+                    'model_resolution': final_resolution.as_dict()}
         returncode = proc.returncode
         stdout_text = (stdout or "").strip()
         raw = (stdout_text + ("\n" + stderr if stderr else "")).strip()
@@ -10960,36 +11354,57 @@ def _council_run_agent(agent: str, prompt: str, timeout_sec: int = 6000,
         reply = reply or "[no reply]"
         if agent == "clau" and not reasoning_capture:
             reasoning_capture = "[claude: no thinking/usage captured]"
-        # ── Capture + persist provider-native session id (context mode only) ──
-        captured_session_id = ""
+        # ── Capture provider-native session id in ALL modes (CMU fix) ──
+        # Broker mode must bind the attestation envelope to the real session, and
+        # the capture/bind must happen BEFORE cleanup deletes that session
+        # (cleanup-before-finalize race). Context persistence stays rc==0-only.
+        captured_session_id = ''
+        if agent in ('ope', 'kilo'):
+            # CMU R4 M2: when the dispatch carries an EXPECTED session (resume_id
+            # or a caller-chosen new_session_id), the anchor PREFERS it. A stream
+            # whose native events differ from the expected session is a foreign
+            # claim and is fail-closed below -- never silently rebased onto it.
+            _expected_session = str(resume_id or new_session_id or '')
+            captured_session_id = _expected_session or _council_extract_opencode_session_id(stdout_text)
+        elif agent == 'codo':
+            captured_session_id = _council_extract_codex_thread_id(stdout_text) or resume_id
+        elif agent == 'pic':
+            captured_session_id = _council_extract_pi_session_id(stdout_text) or resume_id
+        elif agent == 'clau':
+            captured_session_id = resume_id or new_session_id
+        else:
+            captured_session_id = resume_id
         context_turns = 0
-        if context_mode and returncode == 0:
-            if agent == "clau":
-                captured_session_id = resume_id or new_session_id
-            elif agent == "ope":
-                captured_session_id = _council_extract_opencode_session_id(stdout_text) or resume_id
-            elif agent == "codo":
-                captured_session_id = _council_extract_codex_thread_id(stdout_text) or resume_id
-            elif agent == "kilo":
-                captured_session_id = _council_extract_opencode_session_id(stdout_text) or resume_id
-            elif agent == "pic":
-                captured_session_id = _council_extract_pi_session_id(stdout_text) or resume_id
-            else:
-                captured_session_id = resume_id
+        final_resolution, model_error = _council_finalize_model_resolution(
+            resolution, raw, risk_level, dev_level, request_id=request_id,
+            session_id=captured_session_id, returncode=returncode)
+        # CMU R3 H1: attestation AND work product must belong to the same
+        # session. When an anchor is known, any stream line that explicitly
+        # carries a DIFFERENT top-level session is a foreign claim: the
+        # dispatch is rejected (fail closed) instead of delivering another
+        # session's output under exact. Lines without a session field are
+        # not a foreign claim and stay compatible.
+        if agent in ('ope', 'kilo') and captured_session_id:
+            if _council_stream_has_foreign_session(stdout_text, captured_session_id):
+                model_error = model_error or 'COUNCIL_WORK_PRODUCT_SESSION_MISMATCH'
+                final_resolution = replace(final_resolution, resolution_status='unavailable',
+                                           warnings=final_resolution.warnings + ({'warning_name': 'WORK_PRODUCT_SESSION_MISMATCH'},))
+        # CMU R4 M2: context persistence happens ONLY AFTER finalize + the
+        # foreign-session validation above, and only for an accepted (result_ok)
+        # rc==0 turn. A rejected / foreign reply or session is NEVER written to
+        # the context registry (no premature persist of unvalidated work product).
+        if context_mode and returncode == 0 and not model_error:
             if captured_session_id:
                 try:
                     entry = _council_set_context(
                         agent, project_path, captured_session_id, provider,
                         last_prompt=prompt, last_reply=reply,
                     )
-                    context_turns = int(entry.get("turns", 0))
+                    context_turns = int(entry.get('turns', 0))
                 except Exception:
                     pass
-        elif not context_mode:
+        if not context_mode:
             _council_cleanup_broker_session_async(agent, raw, prompt, run_started_at)
-        final_resolution, model_error = _council_finalize_model_resolution(
-            resolution, raw, risk_level, dev_level, request_id=request_id,
-            session_id=captured_session_id, returncode=returncode)
         result_ok = returncode == 0 and not model_error
         return {
             "ok": result_ok,
@@ -11015,14 +11430,20 @@ def _council_run_agent(agent: str, prompt: str, timeout_sec: int = 6000,
                 _council_kill_process_tree(_orphan.pid)
         except Exception:
             pass
-        raw = ((exc.stdout or "") + (chr(10) + exc.stderr if exc.stderr else "")).strip()
-        final_resolution, _ = _council_finalize_model_resolution(
+        raw = ((exc.stdout or '') + (chr(10) + exc.stderr if exc.stderr else '')).strip()
+        _exc_session = locals().get('captured_session_id', '')
+        if not _exc_session and agent in ('ope', 'kilo'):
+            _exc_session = _council_extract_opencode_session_id(raw)
+        final_resolution, model_error = _council_finalize_model_resolution(
             resolution, raw, risk_level, dev_level, request_id=request_id,
-            session_id=locals().get("captured_session_id", ""), returncode=None)
-        return {"ok": False, "returncode": None, "reply": _council_clean_timeout(raw),
-                "raw_preview": raw[:4000], "error": "timeout",
-                "provider": final_resolution.resolved_provider, "model": final_resolution.resolved_model,
-                "model_resolution": final_resolution.as_dict()}
+            session_id=_exc_session, returncode=None)
+        # A native harness error in the partial output keeps its real label; the
+        # transport cause stays 'timeout' -- neither is masked by CMU.
+        _harness_label = model_error if model_error.startswith('COUNCIL_HARNESS_') else ''
+        return {'ok': False, 'returncode': None, 'reply': _council_clean_timeout(raw),
+                'raw_preview': raw[:4000], 'error': 'timeout', 'error_name': _harness_label,
+                'provider': final_resolution.resolved_provider, 'model': final_resolution.resolved_model,
+                'model_resolution': final_resolution.as_dict()}
     except Exception as exc:
         fallback_resolution = locals().get("resolution")
         resolution_payload = (replace(fallback_resolution, resolution_status="unverified").as_dict()
@@ -14188,23 +14609,101 @@ def _council_reject_dispatch(dispatch_id: str, sender: str, target: str,
                                  queue_wait_timeout_sec, state="rejected", error=error)
 
 
+def _council_attest_capability(agent: str) -> dict:
+    """CMU admission capability: does this route have an AVAILABLE provider-native
+    attestation adapter? Source of truth = agents_registry.json (route_id ->
+    hook_format/hooks_dir, via ct._load_agents_registry) x code_tools._MA_HOOK_ADAPTER
+    (format -> installed adapter file name). Only the opencode-plugin adapter
+    (hooks/adapters/opencode-gates.js) emits the session-bound result envelope today;
+    _COUNCIL_ATTEST_EMITTER_FORMATS is that declaration. This checks CAPABILITY only
+    -- it never claims an identity was observed."""
+    fmt, hooks_dir = '', ''
+    try:
+        reg = ct._load_agents_registry() or {}
+        for aid, row in (reg.get('agents') or {}).items():
+            if not isinstance(row, dict):
+                continue
+            if str(row.get('route_id') or aid) != agent:
+                continue
+            targets = row.get('hook_targets')
+            if isinstance(targets, list) and targets:
+                for t in targets:
+                    if isinstance(t, dict) and str(t.get('hook_format') or '') in _COUNCIL_ATTEST_EMITTER_FORMATS:
+                        fmt = str(t.get('hook_format') or '')
+                        hooks_dir = str(t.get('hooks_dir') or '')
+                        break
+            else:
+                fmt = str(row.get('hook_format') or '')
+                hooks_dir = str(row.get('hooks_dir') or '')
+            break
+    except Exception:
+        fmt, hooks_dir = '', ''
+    if fmt not in _COUNCIL_ATTEST_EMITTER_FORMATS:
+        return {'capable': False, 'reason': 'no_attest_emitter_format', 'hook_format': fmt}
+    spec = (getattr(ct, '_MA_HOOK_ADAPTER', {}) or {}).get(fmt)
+    if not spec:
+        return {'capable': False, 'reason': 'no_adapter_spec', 'hook_format': fmt}
+    installed = (Path(hooks_dir) / spec[1]) if hooks_dir else None
+    if not (installed and installed.is_file()):
+        return {'capable': False, 'reason': 'adapter_not_installed', 'hook_format': fmt,
+                'expected_path': str(installed) if installed else ''}
+    return {'capable': True, 'reason': 'adapter_installed', 'hook_format': fmt,
+            'adapter_path': str(installed)}
+
+
+# Hook formats whose installed adapter emits a provider-native, session-bound
+# attestation envelope (the emitter SOT is hooks/adapters/opencode-gates.js).
+_COUNCIL_ATTEST_EMITTER_FORMATS = ('opencode-plugin',)
+
+
+def _council_attest_admission_error(target: str, metadata: dict,
+                                        resolution: 'CouncilModelResolution',
+                                        risk_level: str = 'unknown',
+                                        dev_level: str = 'unknown') -> dict | None:
+    """CLU M2: the ONE capability admission matcher shared by the async
+    preack and the common _council_enqueue_or_run path, so a high-risk route
+    with no available attest adapter is blocked on BOTH sync and async
+    dispatch. Capability only -- never a blanket unverified block."""
+    high_risk = (str(risk_level).lower() in {'high', 'critical'}
+                 or str(dev_level).lower() in {'high', 'critical', 'architecture'})
+    if not high_risk:
+        return None
+    capability = _council_attest_capability(target)
+    if capability.get('capable'):
+        return None
+    return {'ok': False, 'error_name': 'COUNCIL_MODEL_ATTEST_UNSUPPORTED',
+            'error': ('high-risk dispatch requires an available provider-native attestation '
+                      'adapter; route ' + repr(target) + ' has none (' + str(capability.get('reason')) + ')'),
+            'agent': target, 'attest_capability': capability,
+            **resolution.as_dict()}
+
 def _council_preack_resolution_error(target: str, text: str, provider: str, model: str,
-                                     fallback_policy: str = "none",
+                                     fallback_policy: str = 'none',
                                      allowed_fallbacks=None) -> dict | None:
     """A32(a): resolve the model BEFORE an async ack. Return a real error dict when the
     resolution is unavailable (so a caller never gets ok:true for work that can never
     run), else None. _council_worker_model_configured only tests non-emptiness, so a
     bad id like agent/bogus-model passes it; _council_resolve_model is the gate that
-    _council_enqueue_or_run already uses, run early enough to block the ack."""
-    metadata = _route_parse_dispatch_metadata(str(text or ""))
+    _council_enqueue_or_run already uses, run early enough to block the ack.
+    CMU: a HIGH-RISK dispatch on a route with no available attestation adapter can
+    never pass the identity gate -- fail fast here instead of burning the workload
+    and rejecting with COUNCIL_MODEL_UNVERIFIED afterwards. This is a CAPABILITY
+    check, not a blanket unverified block: low/unknown-risk routes and attest-capable
+    routes are admitted exactly as before."""
+    metadata = _route_parse_dispatch_metadata(str(text or ''))
     resolution = _council_resolve_model(
-        target, str(provider or "").strip(), str(model or "").strip(),
-        str(fallback_policy or "none"), allowed_fallbacks,
-        metadata.get("risk_level", "unknown"), metadata.get("dev_level", "unknown"))
-    if resolution.resolution_status == "unavailable":
-        return {"ok": False, "error_name": "COUNCIL_MODEL_UNAVAILABLE",
-                "error": "requested model is unavailable", "agent": target,
+        target, str(provider or '').strip(), str(model or '').strip(),
+        str(fallback_policy or 'none'), allowed_fallbacks,
+        metadata.get('risk_level', 'unknown'), metadata.get('dev_level', 'unknown'))
+    if resolution.resolution_status == 'unavailable':
+        return {'ok': False, 'error_name': 'COUNCIL_MODEL_UNAVAILABLE',
+                'error': 'requested model is unavailable', 'agent': target,
                 **resolution.as_dict()}
+    attest_error = _council_attest_admission_error(
+        target, metadata, resolution,
+        str(metadata.get('risk_level', 'unknown')), str(metadata.get('dev_level', 'unknown')))
+    if attest_error:
+        return attest_error
     return None
 
 
@@ -21572,4 +22071,11 @@ if __name__ == "__main__":
         _keystone_branch = "headless" if not _entry_console else ("hidden" if _keystone_ok else "hide-failed")
         logger.info("CONSOLE_WARP keystone branch=" + _keystone_branch)
         install_proactor_fix()
-        asyncio.run(_run_server())
+        try:
+            asyncio.run(_run_server())
+        except BaseException:
+            # P3 (restart-race R1-B): a fatal server exception must leave a
+            # recoverable traceback in orchestrator.log (and, via the excepthook
+            # installed at import, the per-boot log). Re-raise so rc stays non-zero.
+            logger.critical("orchestrator server run failed", exc_info=True)
+            raise

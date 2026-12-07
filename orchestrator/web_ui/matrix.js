@@ -2406,19 +2406,55 @@ let mapRelationsOn = true;
     if (node === chainPanelEl) return 'panel:' + chainAnchorTool;
     return node.dataset.mmTool ? 'tool:' + node.dataset.mmTool : node.id || node.getAttribute('aria-controls');
   }
+  const childLists = '.mm-branches, .mm-groups, .mm-cluster-body, .mm-tools, .mm-bucket-body';
+  const branchPlacementOrder = new WeakMap();
+  let placementOrder = 0;
+  function mapParentCard(node){
+    if (node === chainPanelEl) return mapCanvas.querySelector('button[data-mm-tool][aria-current="true"]');
+    return node.closest(childLists)?.previousElementSibling;
+  }
+  function parentPlacementOrder(card){
+    return Math.max(pinnedMapNodes.get(mapNodeKey(card))?.order || 0,
+      branchPlacementOrder.get(card.closest('.mm-placed-children')) || 0);
+  }
+  // A later drag of the child is free. A later drag of its parent carries that
+  // placement along, preserving vertical spacing and keeping a clear right edge.
+  function resolvePin(pin, parent, canvas, zoom, gap){
+    if (!pin || !parent || parentPlacementOrder(parent) <= pin.order) return pin;
+    const rect = parent.getBoundingClientRect();
+    return {x:(rect.right - canvas.left) / zoom + Math.max(gap, pin.fromRight),
+      y:((rect.top + rect.bottom) / 2 - canvas.top) / zoom + pin.fromMiddle};
+  }
   function positionPinnedCards(){
     if (!pinnedMapNodes.size) return;
     const canvas = mapCanvas.getBoundingClientRect(), zoom = mapZoomNow();
+    const gap = parseFloat(getComputedStyle(mapCanvas).columnGap);
+    // DOM order is parent first. Move the controlled list as a unit so hidden
+    // children, newly paged leaves and later openings share the same origin.
     for (const card of mapCanvas.querySelectorAll(MM_CARD_SEL)){
-      const pin = pinnedMapNodes.get(mapNodeKey(card));
-      if (!pin) continue;
-      const rect = card.getBoundingClientRect();
+      const saved = pinnedMapNodes.get(mapNodeKey(card));
+      const inherited = branchPlacementOrder.get(card.closest('.mm-placed-children')) || 0;
+      const bucket = card.classList.contains('mm-bucket-btn');
+      if (!saved && !(bucket && inherited)) continue;
+      let rect = card.getBoundingClientRect();
       if (!rect.width) continue;
-      const baseX = (rect.left - canvas.left) / zoom - (parseFloat(card.style.left) || 0);
-      const baseY = (rect.top - canvas.top) / zoom - (parseFloat(card.style.top) || 0);
-      card.style.left = (pin.x - baseX) + 'px';
-      card.style.top = (pin.y - baseY) + 'px';
-      card.classList.add('mm-placed');
+      if (saved){
+        const pin = resolvePin(saved, mapParentCard(card), canvas, zoom, gap);
+        const baseX = (rect.left - canvas.left) / zoom - (parseFloat(card.style.left) || 0);
+        const baseY = (rect.top - canvas.top) / zoom - (parseFloat(card.style.top) || 0);
+        card.style.left = (pin.x - baseX) + 'px';
+        card.style.top = (pin.y - baseY) + 'px';
+        card.classList.add('mm-placed');
+        rect = card.getBoundingClientRect();
+      }
+      const body = card.nextElementSibling;
+      if (!body?.matches(childLists) || body.hidden) continue;
+      body.classList.add('mm-placed-children');
+      const list = body.getBoundingClientRect();
+      const dy = bucket ? rect.top - list.top : (rect.top + rect.bottom - list.top - list.bottom) / 2;
+      body.style.left = ((parseFloat(body.style.left) || 0) + (rect.right - list.left) / zoom + gap) + 'px';
+      body.style.top = ((parseFloat(body.style.top) || 0) + dy / zoom) + 'px';
+      branchPlacementOrder.set(body, Math.max(inherited, saved?.order || 0));
     }
   }
   function mapCardOf(el){
@@ -2674,7 +2710,7 @@ let mapRelationsOn = true;
       const rect = card.getBoundingClientRect();
       if (rect.width) lastColumn = Math.max(lastColumn, (rect.right - cv.left) / k);
     }
-    const pin = pinnedMapNodes.get(mapNodeKey(chainPanelEl));
+    const pin = resolvePin(pinnedMapNodes.get(mapNodeKey(chainPanelEl)), chip, cv, k, 30);
     const left = pin ? pin.x : lastColumn + 30;
     const middle = (r.top + r.height / 2 - cv.top) / k;
     const head = chainPanelEl.querySelector('.mm-chain-panel-head').getBoundingClientRect();
@@ -3183,7 +3219,7 @@ let mapRelationsOn = true;
       const a = parent.getBoundingClientRect(), b = child.getBoundingClientRect();
       const ax = (a.left + a.right) / 2, ay = (a.top + a.bottom) / 2;
       const bx = (b.left + b.right) / 2, by = (b.top + b.bottom) / 2;
-      const horizontal = Math.abs(bx - ax) - (a.width + b.width) / 2 >= Math.abs(by - ay) - (a.height + b.height) / 2;
+      const horizontal = b.left >= a.right || Math.abs(bx - ax) - (a.width + b.width) / 2 >= Math.abs(by - ay) - (a.height + b.height) / 2;
       const start = screenPoint(horizontal ? (bx >= ax ? a.right : a.left) : ax, horizontal ? ay : (by >= ay ? a.bottom : a.top));
       const end = screenPoint(horizontal ? (bx >= ax ? b.left : b.right) : bx, horizontal ? by : (by >= ay ? b.top : b.bottom));
       const x = (start.x + end.x) / 2, y = (start.y + end.y) / 2;
@@ -3385,7 +3421,7 @@ let mapRelationsOn = true;
         // nothing else. lane is still passed so the router's sibling set stays uniform.
         const onRail = [];
         for (const chip of chips){
-          if (head.classList.contains('mm-placed') || chip.classList.contains('mm-placed')) connectPlaced(head, chip, tier, 'tool', group);
+          if (body.classList.contains('mm-placed-children') || chip.classList.contains('mm-placed')) connectPlaced(head, chip, tier, 'tool', group);
           else onRail.push(chip);
         }
         if (onRail.length) connectTrunk(head, onRail, tier, group, lane);
@@ -4329,8 +4365,13 @@ let mapRelationsOn = true;
       mapStage.classList.add('is-panning');
       if (g.node){
         const rect = mapCanvas.getBoundingClientRect(), zoom = mapZoomNow();
-        pinnedMapNodes.set(mapNodeKey(g.node), {x:(input.clientX - rect.left) / zoom - g.grabX,
-          y:(input.clientY - rect.top) / zoom - g.grabY});
+        const x = (input.clientX - rect.left) / zoom - g.grabX;
+        const y = (input.clientY - rect.top) / zoom - g.grabY;
+        const parent = mapParentCard(g.node)?.getBoundingClientRect();
+        g.order ??= ++placementOrder;
+        pinnedMapNodes.set(mapNodeKey(g.node), {x, y, order:g.order,
+          fromRight:parent ? x - (parent.right - rect.left) / zoom : 0,
+          fromMiddle:parent ? y - ((parent.top + parent.bottom) / 2 - rect.top) / zoom : 0});
         requestMapDraw();
       } else {
         const scale = mapStage.getBoundingClientRect().width / mapStage.offsetWidth || 1;
@@ -4492,8 +4533,9 @@ let mapRelationsOn = true;
     // "Vừa khung" (FIT) is a different gesture that must never collapse branches.
     function resetMapToInitial(){
       pinnedMapNodes.clear();
-      for (const card of mapCanvas.querySelectorAll('.mm-placed')){
-        card.classList.remove('mm-placed');
+      for (const card of mapCanvas.querySelectorAll('.mm-placed, .mm-placed-children')){
+        branchPlacementOrder.delete(card);
+        card.classList.remove('mm-placed', 'mm-placed-children');
         card.style.removeProperty('left');
         card.style.removeProperty('top');
       }

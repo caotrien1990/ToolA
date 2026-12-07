@@ -1,27 +1,22 @@
 OPENCODE
 
 ID model:
-opencode/deepseek-v4-flash-free
+opencode/hy4-flash-free
 
 ID model:
-opencode/nemotron-3-ultra-free
+opencode/mimo-v2.6-flash-free
 
 ID model:
-opencode/mimo-v2.5-free
+nvidia/minimaxai/minimax-m3.1-flash
 
 ID model:
-openai-compatible/glm-5.2
+nvidia/z-ai/glm-5.3-flash
 
 ID model:
-openai-compatible/deepseek-v4-pro
-ID model:
-openai-compatible/kimi-k2.7-code
+openrouter/minimax/minimax-m3.1-flash
 
 ID model:
-openai-compatible/ox-alpha
+framewharf/qwen4-max
 
 ID model:
-openai-compatible/grok-4.6-build
-
-ID model:
-openai-compatible/minimax-m3
+xingchi3/xingchi-pool

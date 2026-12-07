@@ -2,9 +2,9 @@
 
 This file is generated for CA routing. Read it before opening source files.
 
-- Root: `D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\8. ToolA\project-orchestrator\bin`
-- Generated: 2026-11-21T06:06:26
-- Files indexed: 6
+- Root: `D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\8. ToolA\project-orchestrator\hooks\adapters`
+- Generated: 2026-12-03T23:39:28
+- Files indexed: 1
 
 ## First Actions
 
@@ -26,29 +26,18 @@ Guardrail: NOT first tool in session -- NOT replacing find_symbol for defs -- es
 
 ## Groups
 
-- `script`: 3 files, 172 LOC
-- `source`: 3 files, 538 LOC
+- `source`: 1 files, 150 LOC
 
 ## Highest Value Files
 
-- `layer2_watch.py` | group `source` | lang `python` | LOC 344 | weight 11: symbol_routed: use function/class refs from INDEX first
-- `evaluate_tool_retrieval.py` | group `source` | lang `python` | LOC 125 | weight 6: symbol_routed: use function/class refs from INDEX first
-- `calibrate_layer2.py` | group `source` | lang `python` | LOC 69 | weight 5: symbol_routed: use function/class refs from INDEX first
-- `a.ps1` | group `script` | lang `powershell` | LOC 153 | weight 3: metadata_first: search or read narrow ranges
-- `watch_layer2.ps1` | group `script` | lang `powershell` | LOC 10 | weight 1: metadata_first: search or read narrow ranges
-- `lock_holder_layer2.ps1` | group `script` | lang `powershell` | LOC 9 | weight 1: metadata_first: search or read narrow ranges
+- `opencode-gates.js` | group `source` | lang `javascript` | LOC 150 | weight 7: symbol_routed: use function/class refs from INDEX first
 
 ## Entrypoints
 
 
 ## Hotspots
 
-- `layer2_watch.py`: complexity 91, 344 LOC, group `source`
-- `a.ps1`: complexity 25, 153 LOC, group `script`
-- `evaluate_tool_retrieval.py`: complexity 20, 125 LOC, group `source`
-- `calibrate_layer2.py`: complexity 14, 69 LOC, group `source`
-- `watch_layer2.ps1`: complexity 0, 10 LOC, group `script`
-- `lock_holder_layer2.ps1`: complexity 0, 9 LOC, group `script`
+- `opencode-gates.js`: complexity 27, 150 LOC, group `source`
 
 ## Deterministic Rules
 

@@ -1,20 +1,20 @@
 # Project Map
 
 - Schema: 2
-- Generated: 2026-11-21T06:06:26
+- Generated: 2026-12-07T17:18:14
 - Root: `D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\8. ToolA\project-orchestrator`
-- Files indexed: 1062
+- Files indexed: 1139
 
 ## Groups
 
-- `config`: 52 files, 19649 LOC
-- `doc`: 336 files, 27912 LOC
-- `entrypoint`: 1 files, 16929 LOC
-- `script`: 15 files, 1401 LOC
-- `source`: 164 files, 101938 LOC
-- `test`: 466 files, 96629 LOC
-- `ui`: 2 files, 67 LOC
-- `unknown`: 26 files, 3408 LOC
+- `config`: 55 files, 20145 LOC
+- `doc`: 360 files, 29869 LOC
+- `entrypoint`: 1 files, 17573 LOC
+- `script`: 15 files, 1410 LOC
+- `source`: 168 files, 95741 LOC
+- `test`: 506 files, 111191 LOC
+- `ui`: 5 files, 10352 LOC
+- `unknown`: 29 files, 4049 LOC
 
 ## Entrypoints
 
@@ -22,16 +22,16 @@
 
 ## Hotspots
 
-- `orchestrator_server.py`: complexity 3998, 16929 LOC, group `entrypoint`
-- `code_tools.py`: complexity 3703, 19926 LOC, group `source`
-- `.council/_r3_before/os_head.py`: complexity 3253, 13917 LOC, group `source`
-- `tools_v15.py`: complexity 1841, 8686 LOC, group `source`
+- `orchestrator_server.py`: complexity 4192, 17573 LOC, group `entrypoint`
+- `code_tools.py`: complexity 3763, 20167 LOC, group `source`
+- `tools_v15.py`: complexity 1881, 8870 LOC, group `source`
+- `orchestrator/web_ui/matrix.js`: complexity 817, 3986 LOC, group `source`
+- `surgical_mapper.py`: complexity 595, 2445 LOC, group `source`
 - `examples/mcp_175_tool_rag.html`: complexity 569, 5 LOC, group `ui`
-- `orchestrator/tools/write/core.py`: complexity 526, 2184 LOC, group `source`
-- `orchestrator/tools/search.py`: complexity 521, 2055 LOC, group `source`
-- `orchestrator/session/store.py`: complexity 422, 2153 LOC, group `source`
-- `surgical_mapper.py`: complexity 400, 1689 LOC, group `source`
-- `orchestrator/search_snapshots.py`: complexity 310, 1312 LOC, group `source`
+- `orchestrator/tools/write/core.py`: complexity 548, 2270 LOC, group `source`
+- `orchestrator/tools/search.py`: complexity 524, 2082 LOC, group `source`
+- `orchestrator/web_views.py`: complexity 486, 1389 LOC, group `source`
+- `orchestrator/session/store.py`: complexity 438, 2226 LOC, group `source`
 
 ## Agent Usage
 

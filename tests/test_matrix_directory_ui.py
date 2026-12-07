@@ -133,6 +133,58 @@ class MatrixDirectoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(after["y"] - before["y"], 300, delta=2)
         self.assertEqual(await page.evaluate("scrollY"), page_y)
 
+    async def test_parent_drag_keeps_its_children_on_the_right(self):
+        page = self.page
+        await page.emulate_media(reduced_motion="reduce")
+        tier = page.locator('.mm-tier[data-mm-tier="T1"]')
+        groups = page.locator("#mm-groups-T1")
+        cluster = groups.locator('.mm-cluster[data-mm-cluster="code"] > button')
+
+        async def drag(node, dx, dy):
+            await node.scroll_into_view_if_needed()
+            box = await node.bounding_box()
+            x, y = box["x"] + box["width"]/2, box["y"] + box["height"]/2
+            await page.mouse.move(x, y)
+            await page.mouse.down()
+            await page.mouse.move(x + dx, y + dy, steps=4)
+            await page.mouse.up()
+            await page.evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+        async def gaps(node, selector):
+            return await node.evaluate("""(parent, selector) => {
+                const r = parent.getBoundingClientRect(), k = parseFloat(document.querySelector('#mm-canvas').style.zoom || 1);
+                return [...parent.nextElementSibling.querySelectorAll(selector)]
+                    .map(c => (c.getBoundingClientRect().left - r.right)/k);
+            }""", selector)
+
+        for width in (390, 1440):
+            with self.subTest(width=width):
+                await page.set_viewport_size({"width": width, "height": 900})
+                await page.reload()
+                if width == 390:
+                    await page.locator('[data-mm-view-action="zoom-out"]').click()
+                # First move the closed parent. Its children do not yet exist.
+                await drag(tier, 75, -30)
+                await page.wait_for_timeout(270)
+                await tier.press("Enter")
+                children = ":scope > .mm-cluster > .mm-cluster-btn"
+                baseline = await gaps(tier, children)
+                self.assertGreater(len(baseline), 1)
+                self.assertGreater(min(baseline), 20)
+                # Place one child to the left by hand, then move the open parent again.
+                await drag(cluster, -100, 25)
+                raw = await gaps(tier, children)
+                self.assertLess(min(raw), 0)
+                await drag(tier, 66, 42)
+                for gap in await gaps(tier, children):
+                    self.assertAlmostEqual(gap, baseline[0], delta=1)
+                await page.wait_for_timeout(270)
+                await tier.press("Enter")
+                await tier.press("Enter")
+                self.assertGreater(min(await gaps(tier, children)), 20)
+                await cluster.press("Enter")
+                self.assertGreater(min(await gaps(cluster, ":scope > .mm-group > button")), 20)
+
     async def test_touch_placement_survives_reopening_and_connects_to_the_moved_panel(self):
         from playwright.async_api import expect
 

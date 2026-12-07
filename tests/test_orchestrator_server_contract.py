@@ -1376,7 +1376,7 @@ process.stdout.write(JSON.stringify(snapshots));
             '{"type":"item.completed","item":{"text":"done"}}',
         ])
         self.assertEqual(orchestrator_server._council_extract_codex_thread_id(codex_jsonl), 'th-abc')
-        ope_jsonl = '{"type":"step","part":{"sessionID":"oc-123","text":"x"}}'
+        ope_jsonl = '{"type":"step_start","sessionID":"oc-123","part":{"text":"x"}}'
         self.assertEqual(orchestrator_server._council_extract_opencode_session_id(ope_jsonl), 'oc-123')
 
     def test_council_runtime_status_tracks_terminal_state(self):
@@ -1420,7 +1420,7 @@ process.stdout.write(JSON.stringify(snapshots));
             orchestrator_server.subprocess.run = lambda cmd, **kwargs: seen.append(cmd)
             cleaned = orchestrator_server._council_cleanup_broker_session(
                 'ope',
-                '{"part":{"sessionID":"ses-trash"}}',
+                '{"type":"step_start","sessionID":"ses-trash","part":{"sessionID":"ses-trash"}}',
                 'prompt',
                 time.time(),
             )
@@ -1490,7 +1490,7 @@ process.stdout.write(JSON.stringify(snapshots));
                     seen['resume_id'] = resume_id
                     import sys as _s
                     return [_s.executable, '-c',
-                            'print(\'{"type":"text","part":{"sessionID":"oc-xyz","text":"ok reply"}}\')']
+                            'print(\'{"type":"text","sessionID":"oc-xyz","part":{"sessionID":"oc-xyz","text":"ok reply"}}\')']
                 orchestrator_server._council_agent_command = fake_cmd
                 # #34: the real cleanup runs `opencode session delete <id>` on a daemon
                 # thread against the LIVE opencode store -- a unit test must never touch
@@ -1502,7 +1502,7 @@ process.stdout.write(JSON.stringify(snapshots));
                 res = orchestrator_server._council_run_agent('ope', 'hello', 30, 'context', str(root))
                 self.assertTrue(res['ok'])
                 self.assertEqual(res['mode'], 'broker')
-                self.assertEqual(res['session_id'], '')
+                self.assertEqual(res['session_id'], 'oc-xyz')
                 # Follow-up turn stays one-shot: no resume id resolved.
                 res2 = orchestrator_server._council_run_agent('ope', 'again', 30, 'context', str(root))
                 self.assertEqual(seen['mode'], 'broker')
@@ -5075,7 +5075,7 @@ class TestCouncilLedgerRecordEndsAtItsNewlineOnly(unittest.IsolatedAsyncioTestCa
         raw = self._record({'type': 'result', 'session_id': 's1', 'provider': 'p',
                             'model': 'm', 'result': self.TEXT})
         self.assertEqual(orchestrator_server._council_attest_model(raw, session_id='s1'),
-                         ('p', 'm', ''))
+                         ({('p', 'm')}, ''))
 
     def test_harness_start_is_proven_by_an_envelope_holding_a_line_break(self):
         raw = self._record({'type': 'system', 'note': self.TEXT})

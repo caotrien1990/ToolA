@@ -1,21 +1,20 @@
 # Project Map
 
 - Schema: 2
-- Generated: 2026-08-14T15:58:03
-- Root: `D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\8. ToolA\project-orchestrator\orchestrator\lifecycle`
-- Files indexed: 2
+- Generated: 2026-12-03T23:39:28
+- Root: `D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\8. ToolA\project-orchestrator\hooks\adapters`
+- Files indexed: 1
 
 ## Groups
 
-- `source`: 2 files, 393 LOC
+- `source`: 1 files, 150 LOC
 
 ## Entrypoints
 
 
 ## Hotspots
 
-- `as_bat_helpers.py`: complexity 70, 328 LOC, group `source`
-- `via_bat_helper.py`: complexity 7, 65 LOC, group `source`
+- `opencode-gates.js`: complexity 27, 150 LOC, group `source`
 
 ## Agent Usage
 

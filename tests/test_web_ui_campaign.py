@@ -314,11 +314,11 @@ class MonitorReadTests(unittest.IsolatedAsyncioTestCase):
     async def test_store_fault_is_not_reported_as_a_dead_bridge(self):
         # WHY (S7): a SQLite/serialisation fault inside dispatch was returned as
         # MONITOR_BRIDGE_UNAVAILABLE, naming a bridge that no longer runs.
-        with patch.object(self.monitor.store, 'dispatch', side_effect=RuntimeError('boom')):
+        with patch.object(self.monitor.query_store, 'dispatch', side_effect=RuntimeError('boom')):
             res = await self.client.get('/api/monitor/graph')
             self.assertEqual(res.status, 500)
             self.assertEqual((await res.json())['error_name'], 'MONITOR_INTERNAL_ERROR')
-        with patch.object(self.monitor.store, 'dispatch', return_value=(500, b'{}')):
+        with patch.object(self.monitor.query_store, 'dispatch', return_value=(500, b'{}')):
             res = await self.client.get('/api/monitor/graph')
             self.assertEqual(res.status, 500)
             self.assertEqual((await res.json())['error_name'], 'MONITOR_INTERNAL_ERROR')
@@ -357,6 +357,9 @@ class MonitorReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data['toolq_parts']['distill_runs']['state'], 'stale')
         self.assertEqual((await self.get_monitor('events/event-0', status=500))['error_name'],
                          'MONITOR_INTERNAL_ERROR')
+        for endpoint, params in [('history', {}), ('evdetail', {'id': 'event-0'})]:
+            problem = await self.get_monitor(endpoint, params, status=500)
+            self.assertEqual(problem['error_name'], 'MONITOR_INTERNAL_ERROR')
         page = await self.client.get('/monitor')
         self.assertEqual(page.status, 200)
         self.assertNotIn(':8099', await page.text())
@@ -378,17 +381,17 @@ class MonitorReadTests(unittest.IsolatedAsyncioTestCase):
     async def test_response_limit_is_inclusive(self):
         self.assertEqual(web_views._MAX_BYTES, 16 * 1024 * 1024)
         body = b'{}' + b' ' * (web_views._MAX_BYTES - 2)
-        with patch.object(self.monitor.store, 'dispatch', return_value=(200, body)):
+        with patch.object(self.monitor.query_store, 'dispatch', return_value=(200, body)):
             res = await self.client.get('/api/monitor/graph')
             self.assertEqual(res.status, 200)
             self.assertEqual(len(await res.read()), web_views._MAX_BYTES)
-        with patch.object(self.monitor.store, 'dispatch', return_value=(200, body + b' ')):
+        with patch.object(self.monitor.query_store, 'dispatch', return_value=(200, body + b' ')):
             err = await self.get_monitor('graph', status=502)
             self.assertEqual(err['error_name'], 'MONITOR_BRIDGE_UNAVAILABLE')
 
-    async def test_health_can_read_last_snapshot_past_graph_timeout(self):
+    async def test_live_and_health_keep_updating_past_graph_timeout(self):
         entered, release, finished = threading.Event(), threading.Event(), threading.Event()
-        dispatch = self.monitor.store.dispatch
+        dispatch = self.monitor.query_store.dispatch
 
         def block_graph(path, params):
             if path == 'graph':
@@ -400,7 +403,7 @@ class MonitorReadTests(unittest.IsolatedAsyncioTestCase):
                     finished.set()
             return dispatch(path, params)
 
-        with patch.object(self.monitor.store, 'dispatch', side_effect=block_graph):
+        with patch.object(self.monitor.query_store, 'dispatch', side_effect=block_graph):
             graph = asyncio.create_task(self.client.get('/api/monitor/graph', params={'repo': 'toola'}))
             try:
                 self.assertTrue(await asyncio.to_thread(entered.wait, 2))
@@ -413,12 +416,114 @@ class MonitorReadTests(unittest.IsolatedAsyncioTestCase):
                 health = await asyncio.wait_for(self.get_monitor('health'), timeout=1)
                 self.assertFalse(finished.is_set())
                 self.assertEqual(health['boot_id'], baseline['boot_id'])
-                self.assertEqual(health['last_build_at'], baseline['last_build_at'])
-                self.assertEqual(health['sources'], baseline['sources'])
-                self.assertGreaterEqual(health['snapshot_age_s'], baseline['snapshot_age_s'])
+                live = await asyncio.wait_for(self.get_monitor('activity'), timeout=1)
+                self.assertGreater(health['last_build_at'], baseline['last_build_at'])
+                self.assertEqual(live['section_state']['events'], 'fresh')
+                self.assertFalse(finished.is_set())
             finally:
                 release.set()
                 await asyncio.gather(graph, return_exceptions=True)
+
+    async def test_live_uses_one_complete_snapshot_while_refresh_is_blocked(self):
+        before = await self.get_monitor('activity')
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked_tick():
+            entered.set()
+            release.wait(4)
+
+        with patch.object(self.monitor.store, 'tick', side_effect=blocked_tick):
+            self.monitor.wake.set()
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                cursor = {'since_seq': before['snapshot_seq'], 'boot_id': before['boot_id']}
+                delta = await asyncio.wait_for(self.get_monitor('activity', cursor), timeout=1)
+                self.assertTrue(delta['delta'])
+                self.assertEqual(delta['snapshot_seq'], before['snapshot_seq'])
+                self.assertEqual(delta['events'], [])
+                self.assertGreaterEqual(delta['snapshot_age_s'], before['snapshot_age_s'])
+            finally:
+                release.set()
+
+    async def test_non_object_results_preserve_feed_and_history(self):
+        with closing(sqlite3.connect(self.audit)) as conn, conn:
+            for aid, envelope, state in (
+                    ('list-result', {'result': ['ok'], 'body': ['old']}, 'applied'),
+                    ('string-result', {'result': 'done'}, 'pending'),
+                    ('legacy-envelope', ['old'], 'applied')):
+                conn.execute('INSERT INTO durable_audit_outbox VALUES (?, ?, ?, ?)',
+                             (aid, json.dumps(envelope), state, time.time()))
+        store = self.monitor.store
+        await self.monitor.run(store.last_attempt.pop, 'events', None)
+        await self.monitor.run(store.tick, ('events',))
+        live = await self.get_monitor('activity')
+        self.assertEqual(live['section_state']['events'], 'fresh')
+        results = {e['id']: e['result'] for e in live['events']}
+        self.assertEqual(results['list-result'], ['ok'])
+        self.assertEqual(results['string-result'], 'done')
+        self.assertIn('legacy-envelope', results)
+        self.assertIn('string-result', [e['id'] for e in live['pending']])
+        history = await self.get_monitor('history', {'q': 'done'})
+        self.assertEqual([e['id'] for e in history['events']], ['string-result'])
+        details = await self.get_monitor('evdetail', {'id': 'legacy-envelope'})
+        self.assertIn('legacy-envelope', details['details'])
+
+    async def test_history_cursor_crosses_empty_pages_and_unknown_filter_matches_display(self):
+        for i in range(6):
+            self.add_event(f'newer-{i}')
+        with closing(sqlite3.connect(self.audit)) as conn, conn:
+            conn.execute("INSERT INTO durable_audit_outbox VALUES (?, ?, 'applied', 1)",
+                         ('old-hit', json.dumps({'result': 'needle'})))
+        params = {'q': 'needle', 'limit': 1}
+        rows = []
+        for index in range(6):
+            result = await self.get_monitor('history', params)
+            rows.extend(e['id'] for e in result['events'])
+            if index == 0:
+                self.assertEqual(rows, [])
+                self.assertTrue(result['has_more'])
+            if not result['has_more']:
+                break
+            params.update(before=result['next_before'], before_aid=result['next_before_aid'])
+        self.assertEqual(rows, ['old-hit'])
+        unknown = await self.get_monitor('history', {'agent': 'unknown'})
+        self.assertEqual([(e['id'], e['agent']) for e in unknown['events']], [('old-hit', 'unknown')])
+
+    async def test_monitor_reports_fetch_failures_and_recovers(self):
+        try:
+            from playwright.async_api import async_playwright, expect
+        except ImportError:
+            self.skipTest('Playwright is not installed')
+
+        sample = await self.get_monitor('activity')
+        async with async_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                self.skipTest('Playwright Chromium is not installed')
+            browser = await pw.chromium.launch()
+            try:
+                page = await browser.new_page()
+                await page.route('**/api/monitor/activity*', lambda route: route.fulfill(json=sample))
+                await page.goto(str(self.client.make_url('/monitor')))
+                badge = page.locator('#modeBadge')
+                await expect(badge).to_contain_text('LIVE')
+                await page.evaluate('clearInterval(S.timer)')
+                for code, message in [(500, 'HTTP 500'), (504, 'phản hồi chậm'), (0, 'Mất kết nối')]:
+                    await page.unroute('**/api/monitor/activity*')
+                    if code:
+                        await page.route('**/api/monitor/activity*', lambda route: route.fulfill(status=code, json={}))
+                    else:
+                        await page.route('**/api/monitor/activity*', lambda route: route.abort())
+                    await page.evaluate('cycle()')
+                    await expect(badge).to_contain_text(message)
+                    await expect(badge).to_contain_text(sample['now'])
+                await page.unroute('**/api/monitor/activity*')
+                restarted = dict(sample, boot_id='new-boot', snapshot_seq=1)
+                await page.route('**/api/monitor/activity*', lambda route: route.fulfill(json=restarted))
+                await page.evaluate('cycle()')
+                await expect(badge).to_contain_text('LIVE')
+                self.assertEqual(await page.evaluate('S.last.boot_id'), 'new-boot')
+            finally:
+                await browser.close()
 
     async def test_readonly_and_cleanup_waits_for_inflight_poll(self):
         monitor = self.monitor

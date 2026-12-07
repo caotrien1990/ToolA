@@ -78,7 +78,7 @@ async def main():
                     )
                     http = subprocess.run(["powershell.exe", "-NoProfile", "-Command", command],
                                           capture_output=True, text=True, encoding="utf-8", timeout=30,
-                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), stdin=subprocess.DEVNULL)
                     record["http_negative_control"] = {"command": command, "stdout": http.stdout,
                                                        "stderr": http.stderr, "exit_code": http.returncode}
                     control = json.loads(http.stdout)
